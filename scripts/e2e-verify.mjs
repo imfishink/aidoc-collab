@@ -34,6 +34,7 @@ async function fixture(t) {
   await writeFile(filePath, markdown);
   const mockT3 = await createMockT3(directory);
   return { directory, filePath, discovery, mockT3, env: {
+    AIDOC_HEADLESS: process.env.AIDOC_HEADLESS ?? "1",
     AIDOC_BRIDGE_PATH: discovery,
     AIDOC_DESKTOP_USER_DATA: profile,
     AIDOC_BINDINGS_PATH: join(directory, "bindings.json"),

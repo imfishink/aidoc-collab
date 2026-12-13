@@ -14,6 +14,7 @@ import { createMockT3 } from "../test/mock-t3.mjs";
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
 const screenshotDir = process.argv[2] ? resolve(process.argv[2]) : undefined;
+const headless = process.env.AIDOC_HEADLESS ?? "1";
 
 async function launch(mode) {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "aidoc-verify-")));
@@ -27,7 +28,7 @@ async function launch(mode) {
       cwd: packageDir,
       args: [packageDir, ...(mode ? ["--demo=" + mode] : [])],
       env: {
-        ...process.env, AIDOC_BRIDGE_PATH: bridgePath, AIDOC_DESKTOP_USER_DATA: userData,
+        ...process.env, AIDOC_HEADLESS: headless, AIDOC_BRIDGE_PATH: bridgePath, AIDOC_DESKTOP_USER_DATA: userData,
         AIDOC_BINDINGS_PATH: join(scratch, "本机设置", "bindings.json"), T3CODE_CLI_PATH: mock.cli,
       },
       timeout: 15000,
@@ -37,6 +38,14 @@ async function launch(mode) {
     page.on("pageerror", (error) => console.error(error));
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByText("AI协作文档", { exact: true }).waitFor();
+    if (headless === "1") {
+      const state = await electron.evaluate(({ app, BrowserWindow }) => ({
+        visible: BrowserWindow.getAllWindows()[0].isVisible(),
+        focused: BrowserWindow.getAllWindows()[0].isFocused(),
+        dockVisible: app.dock?.isVisible() ?? false,
+      }));
+      assert.deepEqual(state, { visible: false, focused: false, dockVisible: false });
+    }
     const discovery = JSON.parse(await readFile(bridgePath, "utf8"));
     assert.equal((await stat(bridgePath)).mode & 0o777, 0o600);
     return { electron, page, scratch, bridgePath, discovery, mock };
@@ -97,6 +106,11 @@ async function verifyBridge() {
     assert.equal((await fetch(origin + BRIDGE_ROUTES.state)).status, 401);
     const open = await post(BRIDGE_ROUTES.openSession, { filePath, waitId: "wait-verify" });
     assert.equal(open.review.currentVersionId, "v1");
+    if (headless === "1") {
+      const window = await running.electron.browserWindow(page);
+      assert.equal(await window.evaluate((browser) => browser.isVisible() || browser.isFocused()), false);
+      assert.equal(await window.evaluate(async (browser) => (await browser.capturePage()).isEmpty()), false);
+    }
     const connected = page.getByRole("button", { name: "已连 AI", exact: true });
     await connected.click();
     await page.getByText("已检测到 t3 CLI", { exact: true }).waitFor();

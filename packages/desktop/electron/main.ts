@@ -23,6 +23,7 @@ let stopInbox: (() => void) | undefined;
 let inboxConflicts = 0;
 const sessions = new Map<string, { title?: string; waitId?: string }>();
 
+const headless = process.env.AIDOC_HEADLESS === "1";
 const demo = process.argv.find((arg) => arg.startsWith("--demo="))?.split("=")[1]
   ?? (process.argv.includes("--demo") ? "ai" : undefined);
 
@@ -39,10 +40,13 @@ function createWindow() {
     width: 1440, height: 900, minWidth: 850, minHeight: 570,
     backgroundColor: "#18191C",
     autoHideMenuBar: true,
+    show: !headless,
+    paintWhenInitiallyHidden: true,
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const } : {}),
     webPreferences: {
       preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
       contextIsolation: true, nodeIntegration: false, sandbox: true,
+      backgroundThrottling: !headless,
     },
   });
   browser.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -57,6 +61,7 @@ function createWindow() {
 
 function foreground() {
   const browser = createWindow();
+  if (headless) return;
   if (browser.isMinimized()) browser.restore();
   browser.show();
   app.focus({ steal: true });
@@ -245,6 +250,7 @@ else {
     void operations.then(() => bridge?.close()).catch(console.error).finally(() => app.quit());
   });
   void app.whenReady().then(async () => {
+    if (headless && process.platform === "darwin") app.dock?.hide();
     registerIpc();
     bridge = await startBridge({
       open: (request) => queue(() => openSession(request)),
@@ -272,6 +278,11 @@ else {
     });
     createWindow();
   }).catch((error: unknown) => {
+    if (headless) {
+      console.error("AI协作文档启动失败", error);
+      app.exit(1);
+      return;
+    }
     dialog.showErrorBox("AI协作文档启动失败", error instanceof Error ? error.message : String(error));
     app.quit();
   });
