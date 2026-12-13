@@ -47,27 +47,24 @@ export function useAnchoredCards(workspaceRef: RefObject<HTMLDivElement | null>,
       }
 
       const origin = rail.getBoundingClientRect().top;
-      const anchors = new Map<string, { target: string; top: number; fallback: boolean }>();
-      for (const element of editor.querySelectorAll<HTMLElement>("[data-target][data-revision]")) {
+      const anchors = new Map<string, { top: number; fallback: boolean }>();
+      for (const element of editor.querySelectorAll<HTMLElement>("[data-revision]")) {
         const fallback = element.classList.contains("revision-widget") && !element.querySelector(".revision");
         const fragment = element.querySelector(".revision") ?? element;
         const rect = fragment.getClientRects()[0];
-        const { revision, target } = element.dataset;
-        if (!rect?.height || !revision || !target) continue;
+        const { revision } = element.dataset;
+        if (!rect?.height || !revision) continue;
         const previous = anchors.get(revision);
         if (!previous || (previous.fallback && !fallback) || (previous.fallback === fallback && rect.top < previous.top)) {
-          anchors.set(revision, { target, top: rect.top, fallback });
+          anchors.set(revision, { top: rect.top, fallback });
         }
       }
-      const tops = new Map<string, number>();
-      for (const { target, top } of anchors.values()) {
-        tops.set(target, Math.min(top - origin, tops.get(target) ?? Infinity));
-      }
       // 同一行的卡片沿正文顺序排列，未定位的卡片排在末尾。
-      const order = new Set([...tops.keys(), ...cards.keys()]);
+      const order = new Set([...anchors.keys(), ...cards.keys()]);
       const positions = placeCards([...order].flatMap((target) => {
         const card = cards.get(target);
-        return card ? [{ target, anchorTop: tops.get(target), height: card.getBoundingClientRect().height }] : [];
+        const anchor = anchors.get(target);
+        return card ? [{ target, anchorTop: anchor && anchor.top - origin, height: card.getBoundingClientRect().height }] : [];
       }));
       for (const { target, top } of positions) {
         const card = cards.get(target)!;

@@ -5,7 +5,7 @@ import type {
   BridgeOpenSessionRequest, BridgeOpenSessionResponse, BridgePushAiRequest, BridgeSubmitHumanRequest,
   BridgeWsEvent, ReviewDocumentFile, TrustedThreadBinding,
 } from "@aidoc-collab/shared";
-import type { BindingEvent, BindingInput, DesktopSession, DraftRequest, ReviewDecision } from "./api.js";
+import type { BindingEvent, BindingInput, DesktopEvent, DesktopSession, DraftRequest, ReviewDecision } from "./api.js";
 import { startBridge } from "./bridge-service.js";
 import { watchInbox } from "./inbox-watcher.js";
 import {
@@ -81,7 +81,8 @@ function session(review: ReviewDocumentFile): DesktopSession {
   };
 }
 
-function publish(review: ReviewDocumentFile, opened = false, local = false) {
+function publish(review: ReviewDocumentFile, event: Partial<Omit<DesktopEvent, "session">> = {}) {
+  const { opened = false, ...details } = event;
   if (opened && current?.review.documentPath !== review.documentPath) {
     inbox?.stop();
     inboxConflicts = 0;
@@ -105,7 +106,7 @@ function publish(review: ReviewDocumentFile, opened = false, local = false) {
   const next = session(review);
   if (opened || current?.review.documentPath === review.documentPath) {
     current = next;
-    window?.webContents.send("document:changed", { session: current, opened, local });
+    window?.webContents.send("document:changed", { session: current, opened, ...details });
   }
   bridge?.broadcast({ type: "state_updated", filePath: review.documentPath, review });
   return next;
@@ -142,7 +143,7 @@ async function openSession(request: BridgeOpenSessionRequest): Promise<BridgeOpe
   foreground();
   const event = { filePath, ...(waitId ? { waitId } : {}) };
   bridge?.broadcast({ type: "session_opened", ...event });
-  publish(review, true);
+  publish(review, { opened: true });
   if (threadId && binding) publishBinding(filePath, binding);
   return { ok: true, ...event, review, t3Bound: binding === undefined ? null : binding?.enabled === true };
 }
@@ -167,7 +168,7 @@ async function submitHuman(request: BridgeSubmitHumanRequest, updatedAt?: string
   const data = { filePath, submission: record.submission, ...(activeWaitId ? { waitId: activeWaitId } : {}), ...(note !== undefined ? { note } : {}) };
   const event: BridgeWsEvent = { type: "human_submitted", ...data };
   bridge?.broadcast(event);
-  publish(review);
+  publish(review, { submitted: updatedAt !== undefined });
   if (current?.review.documentPath === filePath) inbox?.schedule();
   return { response: { ok: true as const, ...data }, record, outboxPath };
 }
@@ -198,7 +199,7 @@ function registerIpc() {
     if (selection.canceled || !selected) return null;
     return queue(async () => {
       const filePath = await documentPath(selected);
-      return publish(await loadReviewForEdit(filePath), true);
+      return publish(await loadReviewForEdit(filePath), { opened: true });
     });
   });
   ipcMain.handle("document:save-draft", (event, request: DraftRequest) => {
@@ -211,14 +212,14 @@ function registerIpc() {
       if (current?.review.documentPath === draft.documentPath && review.pendingRejections?.length && !draft.pendingRejections?.length) {
         inbox?.schedule();
       }
-      return publish(draft, false, true);
+      return publish(draft, { local: true });
     });
   });
   ipcMain.handle("document:decide", (event, request: ReviewDecision) => {
     assertRenderer(event);
     return queue(async () => {
       const review = await loadReviewForEdit(await documentPath(request.filePath));
-      const next = publish(await decide(review, request), false, true);
+      const next = publish(await decide(review, request), { local: true });
       if (current?.review.documentPath === review.documentPath) inbox?.schedule();
       return next;
     });
@@ -228,7 +229,7 @@ function registerIpc() {
     requireCurrentDocument(request.filePath);
     if (typeof request.updatedAt !== "string") throw new RequestError("提交缺少审阅版本");
     const delivery = queue(() => submitHuman(request, request.updatedAt)).then(async ({ record, outboxPath }) =>
-      ({ outboxPath, delivery: await notifyT3(record, outboxPath) }));
+      ({ submissionId: record.submissionId, outboxPath, delivery: await notifyT3(record, outboxPath) }));
     deliveries.add(delivery);
     try { return await delivery; }
     finally { deliveries.delete(delivery); }

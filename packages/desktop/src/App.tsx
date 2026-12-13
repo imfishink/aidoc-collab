@@ -1,15 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import {
   applyAcceptedRevisions, createQuoteAnchor, GROUP_COLOR_PALETTE, pushVersionSnapshot,
 } from "@aidoc-collab/shared";
-import type { RejectedSuggestionFeedback, RevisionItem } from "@aidoc-collab/shared";
+import type { ReasonGroup, RejectedSuggestionFeedback, RevisionItem } from "@aidoc-collab/shared";
 import {
   Check, ChevronDown, ChevronRight, Eye, FileText, FolderOpen, GitBranch, MessageSquare,
   PenLine, Send, Sparkles, Unplug,
 } from "lucide-react";
 import type { DesktopApi, DesktopSession, DesktopSubmission, DraftRequest } from "../electron/api";
-import { pendingAiSuggestions, submissionCount } from "../electron/review-state";
+import { pendingAiSuggestions, submissionCount, updateSubmissionPhase } from "../electron/review-state";
+import type { SubmissionPhase } from "../electron/review-state";
 import { demoSession } from "./demo";
 import { DocEditor } from "./DocEditor";
 import { useAnchoredCards } from "./anchored-cards";
@@ -28,6 +29,8 @@ const liveVersion = (session: DesktopSession) => session.review.versions
   .find(({ id }) => id === session.review.currentVersionId)!;
 const baseOf = (session: DesktopSession) => liveVersion(session).markdown;
 const fileName = (path: string) => path.split(/[/\\]/u).at(-1);
+const noItems: RevisionItem[] = [];
+const noGroups: ReasonGroup[] = [];
 const kindLabels = { edit: "改字", insert: "新增", delete: "删除", comment: "纯批注" };
 
 function humanOnly(snapshot: DesktopSession | null) {
@@ -67,13 +70,13 @@ function App() {
   const [draft, setDraft] = useState(() => humanOnly(initial));
   const [versionId, setVersionId] = useState("");
   const [clean, setClean] = useState(false);
-  const [selected, setSelected] = useState<string | null>(demo === "ai" ? "A" : null);
+  const [selected, setSelected] = useState<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [submissionPhase, setSubmissionPhase] = useState<SubmissionPhase>("idle");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [feedback, setFeedback] = useState("");
-  const [rejecting, setRejecting] = useState<{ target: string; reason: string } | null>(null);
+  const [rejecting, setRejecting] = useState<{ itemId: string; scope: "item" | "group"; reason: string } | null>(null);
   const [editingRejection, setEditingRejection] = useState<{ id: string; reason: string } | null>(null);
   const sessionRef = useRef(initial);
   const fileStates = useRef(new Map<string, DesktopSession>());
@@ -96,7 +99,7 @@ function App() {
     setSession(next);
   }
 
-  function activate(next: DesktopSession) {
+  function activate(next: DesktopSession, submitted = false) {
     const previous = sessionRef.current;
     const switched = previous?.review.documentPath !== next.review.documentPath;
     const known = fileStates.current.get(next.review.documentPath);
@@ -111,12 +114,13 @@ function App() {
         return;
       }
     }
+    const hasSuggestions = pendingAiSuggestions(next.review).length > 0;
+    setSubmissionPhase((phase) => updateSubmissionPhase(phase, { switched, reviewingAi: hasSuggestions, submitted }));
     setDraft(local?.base === baseOf(next) ? local : humanOnly(next));
     if (switched || previous?.review.currentVersionId !== next.review.currentVersionId) {
       setVersionId("");
       setSelected(null);
       setHovered(null);
-      setExpanded(null);
       setRejecting(null);
       setEditingRejection(null);
       setStatus("");
@@ -132,10 +136,10 @@ function App() {
   useEffect(() => {
     if (!api) return;
     let received = false;
-    const unsubscribe = api.onChange(({ session: incoming, local }) => {
+    const unsubscribe = api.onChange(({ session: incoming, local, submitted }) => {
       if (!incoming || local) return;
       received = true;
-      activate(incoming);
+      activate(incoming, submitted);
     });
     void api.current().then((existing) => {
       if (!received && existing) activate(existing);
@@ -185,6 +189,7 @@ function App() {
   }
 
   function changeDraft(changes: Partial<Omit<Draft, "base">>) {
+    if (draftLocked) return;
     const next = { ...draft, ...changes };
     setDraft(next);
     const current = sessionRef.current;
@@ -209,41 +214,44 @@ function App() {
   const historical = Boolean(snapshot && snapshot.id !== currentVersion?.id);
   const base = (historical ? snapshot : currentVersion)?.markdown ?? "";
   const snapshotHasAi = snapshot?.items.some(({ author }) => author === "ai");
-  const pendingAi = pendingAiSuggestions(review);
+  const pendingAi = useMemo(() => pendingAiSuggestions(review), [review]);
   const reviewingAi = pendingAi.length > 0;
   const displayMode = (historical ? snapshotHasAi : reviewingAi) ? "ai" : "human";
-  const aiItems = historical ? snapshot!.items.filter(({ author }) => author === "ai") : pendingAi;
-  const humanItems = historical
+  const aiItems = useMemo(() => (historical ? snapshot!.items.filter(({ author }) => author === "ai") : pendingAi)
+    .map((item) => ({ item, start: revisionRange(base, item)?.start ?? Infinity }))
+    .sort((left, right) => left.start - right.start)
+    .map(({ item }) => item), [base, historical, pendingAi, snapshot]);
+  const humanItems = useMemo(() => historical
     ? individualHumanItems(snapshot!.items.filter(({ author }) => author === "human"), snapshot!.groups)
-    : draft.items;
+    : draft.items, [draft.items, historical, snapshot]);
   const showHuman = displayMode === "human" || (historical && humanItems.length > 0);
-  const shown = historical ? snapshot!.items : reviewingAi ? aiItems : humanItems;
-  const groups = historical ? snapshot!.groups : reviewingAi ? review?.activeGroups ?? [] : [];
-  const canEdit = !historical && !clean && !reviewingAi && !busy;
+  const shown = historical ? snapshot!.items : reviewingAi ? pendingAi : humanItems;
+  const groups = historical ? snapshot!.groups : reviewingAi ? review!.activeGroups : noGroups;
+  const waitingAi = submissionPhase === "waiting_ai";
+  const submitting = submissionPhase === "submitting";
+  const draftLocked = busy || waitingAi || submitting;
+  const canEdit = !historical && !clean && !reviewingAi && !draftLocked;
   const toSubmit = submissionCount(reviewingAi, draft.items, draft.rejections.length);
-  const humanView = displayMode === "human" ? humanWorking(base, humanItems.filter(({ status }) => status !== "rejected")) : undefined;
-  const feedbackAnchors = humanView && !historical && !clean ? draft.rejections.flatMap((feedback) => {
+  const humanView = useMemo(() => displayMode === "human"
+    ? humanWorking(base, humanItems.filter(({ status }) => status !== "rejected")) : undefined,
+  [base, displayMode, humanItems]);
+  const feedbackAnchors = useMemo(() => humanView && !historical && !clean ? draft.rejections.flatMap((feedback) => {
     // 拒绝时原建议仍留在版本历史，可用其中的上下文在当前原稿重新定位。
     const rejected = review?.versions.findLast(({ items }) => items.some(({ id, status }) => id === feedback.itemId && status === "rejected"))
       ?.items.find(({ id }) => id === feedback.itemId);
     const range = rejected && revisionRange(base, rejected);
     return range ? [{ id: feedback.id, range: humanView.toWorking(range) }] : [];
-  }) : [];
+  }) : [], [base, clean, draft.rejections, historical, humanView, review?.versions]);
   const cleanMarkdown = displayMode === "ai"
     ? applyAcceptedRevisions(base, aiItems.filter(({ status }) => status !== "rejected").map((item) => ({ ...item, status: "accepted" }))).markdown
     : humanView?.markdown ?? base;
 
-  function reveal(target: string, origin: "editor" | "panel", itemId?: string) {
-    const area = origin === "editor" ? ".reason-panel" : ".editor-shell";
-    const key = itemId ? "revision" : "target";
-    const node = [...workspace.current?.querySelectorAll<HTMLElement>(area + " [data-" + key + "]") ?? []]
-      .find((element) => element.dataset[key] === (itemId ?? target));
+  function highlight(id: string, origin: "editor" | "panel") {
+    setSelected(id);
+    const selector = origin === "editor" ? ".reason-panel [data-target]" : ".editor-shell [data-revision]";
+    const nodes = workspace.current?.querySelectorAll<HTMLElement>(selector) ?? [];
+    const node = [...nodes].find((element) => (origin === "editor" ? element.dataset.target : element.dataset.revision) === id);
     node?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
-  }
-
-  function highlight(target: string, origin: "editor" | "panel", itemId?: string) {
-    setSelected(target);
-    reveal(target, origin, itemId);
   }
 
   function edit(markdown: string) {
@@ -312,9 +320,9 @@ function App() {
   }
 
   async function submit() {
-    if (!session || historical || !toSubmit || busy) return;
+    if (!session || historical || !toSubmit || draftLocked) return;
     const path = session.review.documentPath;
-    setBusy(true);
+    setSubmissionPhase("submitting");
     setFeedback("");
     try {
       await flush(path);
@@ -323,7 +331,7 @@ function App() {
       if (path === initial?.review.documentPath) {
         const next = { ...current };
         delete next.waitId;
-        activate({ ...next, review: { ...next.review, pendingRejections: [] } });
+        activate({ ...next, review: { ...next.review, pendingRejections: [] } }, true);
         setStatus(current.waitId ? "已提交给 AI" : "演示修订已保存");
       } else if (api) {
         setStatus("正在提交…");
@@ -332,34 +340,64 @@ function App() {
           filePath: path, updatedAt: current.review.updatedAt, groups: [], items,
           ...(current.waitId ? { waitId: current.waitId } : {}),
         });
-        if (sessionRef.current?.review.documentPath === path) setStatus(submissionStatus(result, !!current.waitId));
+        const visible = sessionRef.current?.review;
+        if (visible?.latestSubmissionId === result.submissionId && visible.currentVersionId === current.review.currentVersionId) {
+          setStatus(submissionStatus(result, !!current.waitId));
+        }
       }
-    } catch (error) { showError(error); }
-    finally { setBusy(false); }
+    } catch (error) {
+      if (sessionRef.current?.review.documentPath === path) {
+        setSubmissionPhase((phase) => phase === "submitting" ? "idle" : phase);
+        showError(error);
+      }
+    }
+  }
+
+  function continueEditing() {
+    setSubmissionPhase("idle");
+    setVersionId("");
+    setClean(false);
+    setStatus("");
   }
 
   const active = hovered ?? selected;
+  const aiGroups = useMemo(() => {
+    const groupedItems = new Map<string, RevisionItem[]>();
+    for (const item of aiItems) {
+      if (!item.groupId) continue;
+      const siblings = groupedItems.get(item.groupId);
+      if (siblings) siblings.push(item);
+      else groupedItems.set(item.groupId, [item]);
+    }
+    return groupedItems;
+  }, [aiItems]);
+  const activeGroup = aiItems.find(({ id }) => id === active)?.groupId;
+  const linked = useMemo(() => new Set(activeGroup ? aiGroups.get(activeGroup)?.map(({ id }) => id) : []),
+    [activeGroup, aiGroups]);
   const title = session?.title ?? (review ? fileName(review.documentPath) : undefined);
   const realPath = review && review.documentPath !== initial?.review.documentPath ? review.documentPath : undefined;
   const inboxConflicts = session?.inboxConflicts ?? 0;
   const inboxQueued = session?.inboxQueued ?? 0;
   const currentLabel = currentVersion?.label ?? "版本历史";
 
-  function rejectionForm(target: string, ids: string[]) {
-    if (rejecting?.target !== target) return null;
+  function rejectionForm(item: RevisionItem, siblings: RevisionItem[]) {
+    if (rejecting?.itemId !== item.id) return null;
+    const ids = rejecting.scope === "group" ? siblings.map(({ id }) => id) : [item.id];
     return <form className="rejection-form" onSubmit={(event) => {
       event.preventDefault();
       void decide(ids, "rejected", rejecting.reason);
     }}>
-      <input autoFocus aria-label="拒绝理由" placeholder="选填：告诉 AI 为什么拒绝，直接回车跳过"
-        value={rejecting.reason} disabled={busy} onChange={(event) => setRejecting({ target, reason: event.target.value })}
+      <input autoFocus aria-label="拒绝理由" placeholder="理由（选填），回车提交"
+        value={rejecting.reason} disabled={busy} onChange={(event) => setRejecting({ ...rejecting, reason: event.target.value })}
         onKeyDown={(event) => {
           if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
           if (event.key === "Escape") setRejecting(null);
         }} />
       <div className="rejection-actions">
         <button className="secondary" type="button" disabled={busy} onClick={() => setRejecting(null)}>取消</button>
-        <button className="primary" type="submit" disabled={busy}>确认拒绝</button>
+        <button className="primary" type="submit" disabled={busy}>
+          {rejecting.scope === "group" ? "确认整组拒绝" : "确认拒绝"}
+        </button>
       </div>
     </form>;
   }
@@ -367,17 +405,17 @@ function App() {
   const humanCard = (item: RevisionItem) => <section key={item.id} className={"reason-card human-card" + (active === item.id ? " focused" : "")}
     data-target={item.id} onMouseEnter={() => setHovered(item.id)} onMouseLeave={() => setHovered(null)}>
     <div className="human-card-heading">
-      <button className="locate-human" type="button" onClick={() => highlight(item.id, "panel", item.id)}>
+      <button className="locate-human" type="button" onClick={() => highlight(item.id, "panel")}>
         {item.kind === "comment" ? <MessageSquare size={14} /> : <PenLine size={14} />}
         {kindLabels[item.kind]} <ChevronRight size={13} />
       </button>
-      {!historical && <button className="card-remove" type="button" disabled={busy} onClick={() => removeHumanItem(item.id)}>
+      {!historical && <button className="card-remove" type="button" disabled={draftLocked} onClick={() => removeHumanItem(item.id)}>
         {item.kind === "comment" ? "删除" : "撤销"}
       </button>}
     </div>
     <p className="excerpt">{item.kind === "comment" ? item.originalText : item.proposedText || item.originalText}</p>
     <textarea data-note={item.id} rows={1} placeholder="理由（选填）" aria-label={"填写" + kindLabels[item.kind] + "理由"} value={item.note ?? ""}
-      readOnly={historical} disabled={busy}
+      readOnly={historical || draftLocked}
       onChange={(event) => changeDraft({ items: draft.items.map((candidate) => candidate.id === item.id ? { ...candidate, note: event.target.value } : candidate) })} />
   </section>;
 
@@ -396,7 +434,7 @@ function App() {
         <select value={versionId} aria-label="版本历史" disabled={!review} onChange={(event) => {
           setVersionId(event.target.value);
           setSelected(null);
-          setExpanded(null);
+          setHovered(null);
           setRejecting(null);
           setEditingRejection(null);
         }}>
@@ -411,11 +449,12 @@ function App() {
         <Eye size={18} />纯净预览
       </button>
       <div className="toolbar-spacer" />
-      {session && !historical && <span className={"review-stage" + (reviewingAi ? " pending" : "")}>
-        <i aria-hidden="true" />{reviewingAi ? "待审 AI 建议 · " + pendingAi.length + " 处" : "人工修订"}
+      {session && (!historical || waitingAi) && <span role="status" className={"review-stage" + (waitingAi ? " waiting" : reviewingAi ? " pending" : "")}>
+        <i aria-hidden="true" />{waitingAi ? "等待 AI 回复中…" : reviewingAi ? "待审 AI 建议 · " + pendingAi.length + " 处" : "人工修订"}
       </span>}
       <T3Binding key={realPath} api={api} filePath={realPath} waiting={Boolean(session?.waitId)} />
-      {session && <button type="button" className="primary main-action" disabled={busy || historical || !(reviewingAi ? pendingAi.length : toSubmit)}
+      {waitingAi && <button type="button" className="secondary" onClick={continueEditing}>继续编辑</button>}
+      {session && !waitingAi && <button type="button" className="primary main-action" disabled={draftLocked || historical || !(reviewingAi ? pendingAi.length : toSubmit)}
         onClick={() => void (reviewingAi ? decide(pendingAi.map(({ id }) => id), "accepted") : submit())}>
         {reviewingAi ? <Check size={17} /> : <Send size={15} />}
         {reviewingAi ? "全部采纳" : "提交给 AI (" + toSubmit + ")"}
@@ -427,8 +466,8 @@ function App() {
     </div>}
     {session ? <div className="workspace" ref={workspace}>
       <DocEditor key={review!.documentPath} base={base} markdown={clean ? cleanMarkdown : humanView?.markdown ?? base}
-        items={clean ? [] : shown} groups={groups} humanView={humanView} feedbackAnchors={feedbackAnchors}
-        editable={canEdit} active={active} onHover={setHovered} onFocusGroup={(target) => highlight(target, "editor")}
+        items={clean ? noItems : shown} groups={groups} humanView={humanView} feedbackAnchors={feedbackAnchors}
+        editable={canEdit} active={active} linked={linked} onHover={setHovered} onFocus={(id) => highlight(id, "editor")}
         onChange={edit} onComment={comment} />
       <aside className="reason-panel" aria-labelledby="reasons-heading">
         <div className="panel-title">
@@ -440,59 +479,45 @@ function App() {
             onClick={() => void decide(pendingAi.map(({ id }) => id), "rejected")}>全部拒绝</button>}
         </div>
         <div className="reason-rail" ref={rail}>
-          {displayMode === "ai" && groups.filter(({ author }) => author === "ai").map((group) => {
-            const items = aiItems.filter(({ groupId }) => groupId === group.id);
-            if (!items.length) return null;
-            return <section key={group.id} data-target={group.id}
-              className={"reason-card" + (active === group.id ? " focused" : "")}
-              style={tint(GROUP_COLOR_PALETTE[group.color])}
-              onMouseEnter={() => setHovered(group.id)} onMouseLeave={() => setHovered(null)}>
-              <button type="button" className="reason-heading" aria-expanded={expanded === group.id}
-                onClick={() => { highlight(group.id, "panel"); setExpanded(expanded === group.id ? null : group.id); }}>
-                <span className="reason-letter">{group.label}</span>
-                <span>{group.title || "原因 " + group.label}</span>
-                <span className="reason-count">{items.length} 处</span>
-                {expanded === group.id ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+          {displayMode === "ai" && aiItems.map((item) => {
+            const group = groups.find(({ id }) => id === item.groupId);
+            const siblings = (group && aiGroups.get(group.id)) ?? [item];
+            const multiple = siblings.length > 1;
+            const emphasis = active === item.id ? " focused" : linked.has(item.id) ? " linked" : "";
+            return <section key={item.id} data-target={item.id} data-group={group?.id}
+              className={"reason-card ai-card" + emphasis} style={tint(group ? GROUP_COLOR_PALETTE[group.color] : "#9AA0AC")}
+              onMouseEnter={() => setHovered(item.id)} onMouseLeave={() => setHovered(null)}>
+              <button type="button" className="reason-heading" onClick={() => highlight(item.id, "panel")}>
+                {group && <span className="reason-letter">{group.label}</span>}
+                <span className="reason-title">{group ? group.title || "原因 " + group.label : kindLabels[item.kind]}</span>
+                {!historical && multiple && <span className="reason-count">{siblings.indexOf(item) + 1}/{siblings.length}</span>}
               </button>
-              {group.humanFeedback && <div className="human-feedback" data-status={group.humanFeedback.status}>
-                {group.humanFeedback.status === "accepted" ? <Check size={16} /> : <MessageSquare size={15} />}
+              {(!group?.reason || historical || clean) && <p className="ai-excerpt">{item.proposedText || item.originalText}</p>}
+              {(group?.reason || item.note) && <p className="reason-copy">{group?.reason || item.note}</p>}
+              {group?.humanFeedback && <div className="human-feedback" data-status={group.humanFeedback.status}>
+                {group.humanFeedback.status === "accepted" ? <Check size={14} /> : <MessageSquare size={13} />}
                 <span>{group.humanFeedback.message || { accepted: "已采纳你的建议", modified: "部分采纳了你的建议", rejected: "保留原写法" }[group.humanFeedback.status]}</span>
               </div>}
-              {group.reason && <p className="reason-copy">{group.reason}</p>}
-              {!historical && <div className="group-actions">
-                <button className={active === group.id ? "primary" : "secondary"} type="button" disabled={busy}
-                  onClick={() => void decide(items.map(({ id }) => id), "accepted")}>{items.length > 1 ? "整组采纳" : "采纳"}</button>
-                <button className="secondary" type="button" disabled={busy}
-                  onClick={() => setRejecting({ target: "group:" + group.id, reason: "" })}>{items.length > 1 ? "整组拒绝" : "拒绝"}</button>
-              </div>}
-              {!historical && rejectionForm("group:" + group.id, items.map(({ id }) => id))}
-              {expanded === group.id && <div className="reason-details">{items.map((item) => <div className="ai-row" key={item.id}>
-                <button type="button" className="ai-excerpt" onClick={() => highlight(group.id, "panel", item.id)}>{item.proposedText || item.originalText}</button>
-                {historical ? <small>{{ pending: "待处理", accepted: "已采纳", rejected: "已拒绝" }[item.status]}</small>
-                  : <div className="item-actions">
+              {historical ? <small className="ai-item-status">{{ pending: "待处理", accepted: "已采纳", rejected: "已拒绝" }[item.status]}</small>
+                : <div className="ai-actions">
+                  <div className="item-actions">
                     <button type="button" disabled={busy} onClick={() => void decide([item.id], "accepted")}>采纳</button>
-                    <button type="button" disabled={busy} onClick={() => setRejecting({ target: "item:" + item.id, reason: "" })}>拒绝</button>
+                    <button type="button" disabled={busy} onClick={() => setRejecting({ itemId: item.id, scope: "item", reason: "" })}>拒绝</button>
+                  </div>
+                  {multiple && <div className="group-actions">
+                    <button type="button" disabled={busy} onClick={() => void decide(siblings.map(({ id }) => id), "accepted")}>整组采纳</button>
+                    <button type="button" disabled={busy} onClick={() => setRejecting({ itemId: item.id, scope: "group", reason: "" })}>整组拒绝</button>
                   </div>}
-                {!historical && rejectionForm("item:" + item.id, [item.id])}
-              </div>)}</div>}
+                </div>}
+              {!historical && rejectionForm(item, siblings)}
             </section>;
           })}
-          {displayMode === "ai" && aiItems.filter(({ groupId }) => !groupId).map((item) => <section
-            className={"reason-card" + (active === item.id ? " focused" : "")} key={item.id} data-target={item.id} style={tint("#9AA0AC")}>
-            <button className="ai-excerpt" type="button" onClick={() => highlight(item.id, "panel", item.id)}>{item.proposedText || item.originalText}</button>
-            {item.note && <p className="reason-copy">{item.note}</p>}
-            {!historical && <div className="group-actions">
-              <button className="secondary" type="button" disabled={busy} onClick={() => void decide([item.id], "accepted")}>采纳</button>
-              <button className="secondary" type="button" disabled={busy} onClick={() => setRejecting({ target: "item:" + item.id, reason: "" })}>拒绝</button>
-            </div>}
-            {!historical && rejectionForm("item:" + item.id, [item.id])}
-          </section>)}
           {showHuman && <>
             {!historical && draft.rejections.map((rejection) => <article key={rejection.id} data-target={rejection.id}
               className={"reason-card rejected-card" + (active === rejection.id ? " focused" : "")}
               onMouseEnter={() => setHovered(rejection.id)} onMouseLeave={() => setHovered(null)}>
                 <h3>{feedbackAnchors.some(({ id }) => id === rejection.id)
-                  ? <button className="locate-human" type="button" onClick={() => highlight(rejection.id, "panel", rejection.id)}>
+                  ? <button className="locate-human" type="button" onClick={() => highlight(rejection.id, "panel")}>
                     <MessageSquare size={14} />拒绝反馈 <ChevronRight size={13} />
                   </button>
                   : "拒绝反馈"}</h3>
@@ -500,11 +525,11 @@ function App() {
                 {editingRejection?.id === rejection.id ? <form className="rejection-form" onSubmit={(event) => {
                   event.preventDefault();
                   const reason = editingRejection.reason.trim();
-                  if (!reason || busy) return;
+                  if (!reason || draftLocked) return;
                   changeDraft({ rejections: draft.rejections.map((item) => item.id === rejection.id ? { ...item, reason } : item) });
                   setEditingRejection(null);
                 }}>
-                  <input autoFocus aria-label="编辑拒绝理由" value={editingRejection.reason} disabled={busy}
+                  <input autoFocus aria-label="编辑拒绝理由" value={editingRejection.reason} disabled={draftLocked}
                     onChange={(event) => setEditingRejection({ id: rejection.id, reason: event.target.value })}
                     onKeyDown={(event) => {
                       if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
@@ -512,13 +537,13 @@ function App() {
                     }} />
                   <div className="rejection-actions">
                     <button className="secondary" type="button" onClick={() => setEditingRejection(null)}>取消</button>
-                    <button className="primary" type="submit" disabled={busy || !editingRejection.reason.trim()}>保存理由</button>
+                    <button className="primary" type="submit" disabled={draftLocked || !editingRejection.reason.trim()}>保存理由</button>
                   </div>
                 </form> : <>
                   <p className="reason-copy">{rejection.reason}</p>
                   <div className="item-actions">
-                    <button type="button" disabled={busy} onClick={() => setEditingRejection({ id: rejection.id, reason: rejection.reason })}>编辑理由</button>
-                    <button type="button" disabled={busy}
+                    <button type="button" disabled={draftLocked} onClick={() => setEditingRejection({ id: rejection.id, reason: rejection.reason })}>编辑理由</button>
+                    <button type="button" disabled={draftLocked}
                       onClick={() => changeDraft({ rejections: draft.rejections.filter(({ id }) => id !== rejection.id) })}>移除理由</button>
                   </div>
                 </>}

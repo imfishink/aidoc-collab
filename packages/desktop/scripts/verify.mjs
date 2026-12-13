@@ -170,7 +170,6 @@ async function verifyBridge() {
     await page.getByLabel("版本历史").selectOption("v1");
     await page.getByText("v1 只读", { exact: true }).waitFor();
     await page.getByLabel("版本历史").selectOption("");
-    await page.getByRole("button", { name: /提早说结论/ }).click();
     await page.getByRole("button", { name: "采纳", exact: true }).first().click();
     await page.getByText("已采纳修订", { exact: true }).waitFor();
     assert.match(await readFile(filePath, "utf8"), /先讲结论。第二句保留为批注。/u);
@@ -203,7 +202,6 @@ async function verifyBridge() {
     await page.getByText("已拒绝修订", { exact: true }).waitFor();
     assert.equal(await readFile(filePath, "utf8"), finalMarkdown);
     await page.getByLabel("版本历史").selectOption("v5");
-    await page.getByRole("button", { name: /提早说结论/ }).click();
     await page.getByText("已拒绝", { exact: true }).waitFor();
     await page.getByLabel("版本历史").selectOption("");
     const latest = (await get(route)).review;
@@ -281,20 +279,23 @@ async function screenshots() {
   try {
     await ai.page.setViewportSize({ width: 1440, height: 960 });
     await ai.page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
-    const a = ai.page.locator(".article .revision-badge").filter({ hasText: /^A$/u });
-    const b = ai.page.locator(".article .revision-badge").filter({ hasText: /^B$/u });
-    await b.click();
-    await a.first().click();
-    await ai.page.getByRole("button", { name: "整组拒绝" }).click();
-    await ai.page.getByRole("textbox", { name: "拒绝理由" }).waitFor();
+    const a1 = ai.page.locator('.ai-card[data-target="ai-1"]');
+    const a2 = ai.page.locator('.ai-card[data-target="ai-3"]');
+    const b = ai.page.locator('.ai-card[data-target="ai-2"]');
+    await b.getByRole("button", { name: "拒绝", exact: true }).click();
+    await b.getByRole("textbox", { name: "拒绝理由" }).waitFor();
     await ai.page.locator(".workspace").evaluate((stage) => { stage.scrollTop = 0; });
-    await ai.page.mouse.move(18, 110);
-    assert.equal(await ai.page.locator(".article .revision-widget.hot[data-target=A]").count(), 2);
-    assert.equal(await ai.page.locator(".article .revision.hot[data-target=B]").count(), 0);
-    assert.ok(await ai.page.locator(".revision-outlines > span").count() >= 2);
+    await ai.page.locator('.article .revision.removed[data-revision="ai-1"]').hover();
+    await a1.and(ai.page.locator(".focused")).waitFor();
+    await a2.and(ai.page.locator(".linked")).waitFor();
+    assert.equal(await a1.locator(".reason-count").textContent(), "1/2");
+    assert.equal(await a2.locator(".reason-count").textContent(), "2/2");
+    assert.equal(await b.locator(".reason-count, .group-actions").count(), 0);
+    assert.equal(await ai.page.locator(".article .revision.removed.linked").count(), 1);
     await assertRail(ai.page, [
-      ["A", '.article .revision.removed[data-revision="ai-1"]'],
-      ["B", '.article .revision.removed[data-revision="ai-2"]'],
+      ["ai-1", '.article .revision.removed[data-revision="ai-1"]'],
+      ["ai-3", '.article .revision.removed[data-revision="ai-3"]'],
+      ["ai-2", '.article .revision.removed[data-revision="ai-2"]'],
     ], { exact: true });
     await verifyToolbarLabels(ai.page);
     await verifyArticleFits(ai.page);
@@ -317,6 +318,8 @@ async function screenshots() {
       ["human-2", '.article .revision.commented[data-revision="human-2"]'],
       ["demo-rejection", '.article .rejected-anchor[data-revision="demo-rejection"]'],
     ], { exact: true });
+    await human.page.locator('.article [data-revision="human-1"] .revision.removed').hover();
+    await human.page.locator('.human-card.focused[data-target="human-1"]').waitFor();
     await verifyToolbarLabels(human.page);
     await verifyArticleFits(human.page);
     await human.page.screenshot({ path: join(screenshotDir, "02-人类混合修订与合并理由态.png") });

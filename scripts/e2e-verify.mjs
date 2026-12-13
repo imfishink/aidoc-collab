@@ -142,6 +142,36 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       await page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
       assert.equal(await page.locator(".article .revision-badge").filter({ hasText: /^A$/u }).count(), 2);
       assert.equal(await page.locator(".article .revision-badge").filter({ hasText: /^B$/u }).count(), 1);
+      const a1 = page.locator('.ai-card[data-target="a1"]');
+      const a2 = page.locator('.ai-card[data-target="a2"]');
+      const b1 = page.locator('.ai-card[data-target="b1"]');
+      const a1Text = page.locator('.article .revision.removed[data-revision="a1"]');
+      const a2Text = page.locator('.article .revision.removed[data-revision="a2"]');
+      await assertRail(page, [
+        ["a1", '.article .removed[data-revision="a1"]'],
+        ["b1", '.article .removed[data-revision="b1"]'],
+        ["a2", '.article .removed[data-revision="a2"]'],
+      ]);
+      assert.equal(await page.locator(".ai-card").count(), 3);
+      assert.equal(await a1.locator(".reason-count").textContent(), "1/2");
+      assert.equal(await a2.locator(".reason-count").textContent(), "2/2");
+      assert.equal(await b1.locator(".reason-count, .group-actions").count(), 0);
+      await a1Text.hover();
+      await a1.and(page.locator(".focused")).waitFor();
+      await a2.and(page.locator(".linked")).waitFor();
+      await a2Text.and(page.locator(".linked")).waitFor();
+      assert.equal(await b1.and(page.locator(".focused, .linked")).count(), 0);
+      await a2.hover();
+      await a2Text.and(page.locator(".hot")).waitFor();
+      await a1Text.and(page.locator(".linked")).waitFor();
+      await page.locator(".toolbar").hover();
+      assert.equal(await page.locator(".ai-card.focused, .ai-card.linked").count(), 0);
+      await a1Text.click();
+      await page.locator(".toolbar").hover();
+      await a1.and(page.locator(".focused")).waitFor();
+      await page.locator('.article [data-revision="a2"] .revision-badge').click();
+      await page.locator(".toolbar").hover();
+      await a2.and(page.locator(".focused")).waitFor();
       await Promise.race([heartbeat.promise, delay(3_000, null, { ref: false }).then(() => assert.fail("未收到两次 MCP 心跳"))]);
       assert.deepEqual(progress.slice(0, 2).map(({ progress }) => progress), [1, 2]);
       assert.match(progress[0].message, /等待人工审阅提交/u);
@@ -191,6 +221,8 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(comments[0].anchor.exact, aside);
       assert.equal(comments[0].proposedText, "");
       await page.getByText("已提交给 AI", { exact: true }).waitFor();
+      await page.getByText("等待 AI 回复中…", { exact: true }).waitFor();
+      assert.equal(await page.locator(".article").getAttribute("contenteditable"), "false");
       await page.getByRole("button", { name: "离线", exact: true }).waitFor();
       assert.equal(await readFile(filePath, "utf8"), markdown);
 
@@ -204,8 +236,9 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(second.status, "opened");
       assert.equal(second.source, "bridge");
       assert.equal(second.versionId, "v4");
-      await page.getByText(feedback.message, { exact: true }).waitFor();
-      await page.getByRole("button", { name: "全部采纳" }).click();
+      await page.locator('.ai-card[data-target="c1"]').getByText(feedback.message, { exact: true }).waitFor();
+      await page.getByText("等待 AI 回复中…", { exact: true }).waitFor({ state: "hidden" });
+      await page.locator('.ai-card[data-target="c2"]').getByRole("button", { name: "整组采纳", exact: true }).click();
       await page.getByText("已采纳修订", { exact: true }).waitFor();
       const finalMarkdown = markdown.replace(originalLead, edited).replace(aside, "你会怎么判断？");
       assert.equal(await readFile(filePath, "utf8"), finalMarkdown);
@@ -580,13 +613,13 @@ test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点�
         items: [suggestion("B", aside, "读者会怎么判断？"), suggestion("A", lead, "先说结论。")],
       });
       const aiAnchors = [
-        ["A", '.article .removed[data-revision="anchor-A"]'],
-        ["B", '.article .removed[data-revision="anchor-B"]'],
+        ["anchor-A", '.article .removed[data-revision="anchor-A"]'],
+        ["anchor-B", '.article .removed[data-revision="anchor-B"]'],
       ];
       await assertRail(page, aiAnchors);
-      const b = page.locator('.reason-card[data-target="B"]');
+      const b = page.locator('.reason-card[data-target="anchor-B"]');
       const beforeExpansion = (await b.boundingBox()).y;
-      await page.locator('.reason-card[data-target="A"]').getByRole("button", { name: "拒绝", exact: true }).click();
+      await page.locator('.reason-card[data-target="anchor-A"]').getByRole("button", { name: "拒绝", exact: true }).click();
       await page.getByRole("textbox", { name: "拒绝理由" }).waitFor();
       await assertRail(page, aiAnchors);
       assert.ok((await b.boundingBox()).y > beforeExpansion);
@@ -612,6 +645,16 @@ test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点�
       const preserved = edits.filter({ hasText: later });
       const preservedId = await preserved.getAttribute("data-target");
       const mark = page.locator(`.article .commented[data-revision="${preservedId}"]`);
+      const addedText = page.locator(".article .revision.added").filter({ hasText: "开门见山" });
+      await addedText.hover();
+      await first.and(page.locator(".focused")).waitFor();
+      await mark.hover();
+      await preserved.and(page.locator(".focused")).waitFor();
+      await page.locator(".toolbar").hover();
+      await first.hover();
+      await addedText.and(page.locator(".hot")).waitFor();
+      await preserved.hover({ position: { x: 8, y: 8 } });
+      await mark.and(page.locator(".hot")).waitFor();
       const article = page.locator(".article");
       const workspace = page.locator(".workspace");
       const stageTop = await workspace.evaluate((stage) => stage.getBoundingClientRect().top);
@@ -694,12 +737,10 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       });
       await page.getByText("待审 AI 建议 · 3 处", { exact: true }).waitFor();
       assert.equal(await page.locator(".article").getAttribute("contenteditable"), "false");
-      await page.getByRole("button", { name: /调整文稿/u }).click();
-      const first = page.locator(".ai-row").filter({ hasText: newLead });
+      const first = page.locator('.ai-card[data-target="review-1"]');
       await first.getByRole("button", { name: "采纳", exact: true }).click();
       await page.getByText("待审 AI 建议 · 2 处", { exact: true }).waitFor();
-      await page.getByRole("button", { name: /调整文稿/u }).click();
-      const second = page.locator(".ai-row").filter({ hasText: proposedClosing });
+      const second = page.locator('.ai-card[data-target="review-2"]');
       await second.getByRole("button", { name: "拒绝", exact: true }).click();
       await second.getByRole("textbox", { name: "拒绝理由" }).fill(originalReason);
       await second.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
@@ -726,13 +767,16 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       const feedbackCard = page.locator(".rejected-card");
       const feedbackId = await feedbackCard.getAttribute("data-target");
       await assertRail(page, [[feedbackId, ".article .rejected-anchor"]], { exact: true });
+      await page.locator(".article .rejected-anchor").hover();
+      await feedbackCard.and(page.locator(".focused")).waitFor();
       assert.equal(await page.locator(".article").getAttribute("contenteditable"), "true");
       await page.getByRole("button", { name: "编辑理由", exact: true }).click();
       await page.getByRole("textbox", { name: "编辑拒绝理由" }).fill(updatedReason);
       await page.getByRole("button", { name: "保存理由", exact: true }).click();
       await page.getByRole("button", { name: "提交给 AI (1)", exact: true }).click();
       await page.getByText("已提交，AI 正在排队处理", { exact: true }).waitFor();
-      assert.equal(await page.getByRole("button", { name: "提交给 AI (0)", exact: true }).isDisabled(), true);
+      await page.getByText("等待 AI 回复中…", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: /提交给 AI/u }).count(), 0);
       const review = await readJson(sidecar);
       const [record] = review.submissions;
       const outbox = getOutboxSubmissionPath(filePath, record.submissionId);
@@ -746,6 +790,8 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       assert.deepEqual(delivery.args, ["thread", "send", "--json", threadId, "-"]);
       assert.match(delivery.message, /本次有 0 条改动、0 条批注、1 条拒绝反馈/u);
 
+      await page.getByRole("button", { name: "继续编辑", exact: true }).click();
+      assert.equal(await page.locator(".article").getAttribute("contenteditable"), "true");
       await selectText(page, aside);
       await page.getByRole("button", { name: "仅批注" }).click();
       await page.getByRole("textbox", { name: "填写纯批注理由" }).fill(draftNote);
@@ -760,6 +806,111 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       assert.equal(await page.getByRole("textbox", { name: "填写纯批注理由" }).inputValue(), draftNote);
       await page.getByRole("button", { name: "提交给 AI (1)", exact: true }).waitFor();
       assert.match(await page.locator(".article").innerText(), new RegExp(newLead, "u"));
+    });
+  });
+});
+
+
+test("整组拒绝只处理组内待审项并逐条保存理由，组外建议仍可单条采纳", { timeout: 35_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  await withDesktop(setup, async (page) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", {
+        filePath,
+        groups: [reasonGroup("A", "orange", "调整措辞", "把两句说短。"),
+          reasonGroup("B", "cyan", "保留提问", "让读者自行判断。")],
+        items: [edit("a2", "A", closing, "再补个例子。"), edit("b1", "B", aside, "你会怎么想？"),
+          edit("a1", "A", lead, "先说结论。")],
+      });
+      const a1 = page.locator('.ai-card[data-target="a1"]');
+      const a2 = page.locator('.ai-card[data-target="a2"]');
+      const b = page.locator('.ai-card[data-target="b1"]');
+      await a2.getByRole("button", { name: "整组拒绝", exact: true }).click();
+      const box = a2.getByRole("textbox", { name: "拒绝理由" });
+      await box.waitFor();
+      assert.equal(await a1.getByRole("textbox").count(), 0);
+      assert.equal(await a1.locator(".reason-count").textContent(), "1/2");
+      assert.equal(await a2.locator(".reason-count").textContent(), "2/2");
+      const reason = "开头与结尾需要保留原来的节奏。";
+      await box.fill(reason);
+      await a2.getByRole("button", { name: "确认整组拒绝", exact: true }).click();
+      await page.getByText("待审 AI 建议 · 1 处", { exact: true }).waitFor();
+      assert.equal(await page.locator(".ai-card").count(), 1);
+      assert.equal(await b.locator(".group-actions").count(), 0);
+      const { review } = await call(client, "get_review_state", { filePath });
+      assert.deepEqual(review.pendingRejections.map(({ itemId, reason }) => [itemId, reason]).sort(), [
+        ["a1", reason], ["a2", reason],
+      ]);
+      assert.equal(await readFile(filePath, "utf8"), markdown);
+      await b.getByRole("button", { name: "采纳", exact: true }).click();
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
+      assert.equal(await readFile(filePath, "utf8"), markdown.replace(aside, "你会怎么想？"));
+    });
+  });
+});
+
+test("提交进入临时只读态，继续编辑可解锁，收件箱与重开正确恢复阶段", { timeout: 50_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  const addComment = async (page, quote) => {
+    await selectText(page, quote);
+    await page.getByRole("button", { name: "仅批注" }).click();
+  };
+  await withDesktop(setup, async (page, electron) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", { filePath });
+      const article = page.locator(".article");
+      const waiting = page.getByText("等待 AI 回复中…", { exact: true });
+      const resume = page.getByRole("button", { name: "继续编辑", exact: true });
+      const submit = (count) => page.getByRole("button", { name: "提交给 AI (" + count + ")", exact: true }).click();
+
+      await addComment(page, aside);
+      await submit(1);
+      await waiting.waitFor();
+      assert.equal(await article.getAttribute("contenteditable"), "false");
+      assert.equal(await page.getByRole("button", { name: /提交给 AI/u }).count(), 0);
+      await article.evaluate((node) => {
+        node.focus();
+        const selection = window.getSelection();
+        selection.selectAllChildren(node.firstElementChild);
+      });
+      await page.keyboard.insertText("不应写入");
+      assert.doesNotMatch(await article.innerText(), /不应写入/u);
+      assert.equal(await page.getByRole("button", { name: "仅批注" }).count(), 0);
+      await resume.click();
+      await waiting.waitFor({ state: "hidden" });
+      assert.equal(await article.getAttribute("contenteditable"), "true");
+
+      await addComment(page, closing);
+      await submit(2);
+      await waiting.waitFor();
+      const { review } = await call(client, "get_review_state", { filePath });
+      const requestId = "waiting-ai-inbox";
+      const inbox = getInboxRequestPath(filePath, requestId);
+      await mkdir(dirname(inbox), { recursive: true });
+      await writeFile(inbox + ".tmp", JSON.stringify({
+        schemaVersion: 1, requestId, documentPath: filePath, sessionId: review.sessionId,
+        roundId: review.activeRoundId, baseVersionId: review.currentVersionId, baseMarkdownHash: hashMarkdown(markdown),
+        groups: [], items: [edit("reply", undefined, lead, "先说结论。")], createdAt,
+      }));
+      await rename(inbox + ".tmp", inbox);
+      await page.locator('.ai-card[data-target="reply"]').waitFor();
+      await waiting.waitFor({ state: "hidden" });
+      assert.equal(await resume.count(), 0);
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+      await submit(2);
+      await waiting.waitFor();
+      await closeLastWindow(electron, page);
+    });
+  });
+
+  await withDesktop(setup, async (page) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", { filePath });
+      await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "继续编辑", exact: true }).count(), 0);
+      assert.equal(await page.locator(".article").getAttribute("contenteditable"), "true");
     });
   });
 });

@@ -8,7 +8,7 @@ import {
   createQuoteAnchor, getAidocInboxDir, getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown,
 } from "@aidoc-collab/shared";
 import { watchInbox } from "../electron/inbox-watcher.ts";
-import { pendingAiSuggestions, submissionCount } from "../electron/review-state.ts";
+import { pendingAiSuggestions, submissionCount, updateSubmissionPhase } from "../electron/review-state.ts";
 import { consumeInboxRequest, decide, humanDraft, loadReviewForEdit, pushAi, readReviewReadOnly, saveReview, submitHuman } from "../electron/store.ts";
 
 const markdown = "这是原稿。\n";
@@ -187,6 +187,21 @@ test("模型 C 从持久化建议决定阶段，锁定人工修订直到最后�
   assert.equal(pendingAiSuggestions(review).length, 0);
   assert.equal(review.pendingRejections, undefined);
   assert.equal(humanDraft(review, human).activeItems[0].id, "human-1");
+});
+
+test("等待态以本窗口提交落盘为准，收到建议或切换文档后退出", () => {
+  const sameDocument = { switched: false, reviewingAi: false, submitted: false };
+  const submitted = { ...sameDocument, submitted: true };
+  const received = { ...sameDocument, reviewingAi: true };
+  assert.equal(updateSubmissionPhase("idle", sameDocument), "idle");
+  assert.equal(updateSubmissionPhase("idle", submitted), "idle");
+  assert.equal(updateSubmissionPhase("submitting", sameDocument), "submitting");
+  assert.equal(updateSubmissionPhase("submitting", submitted), "waiting_ai");
+  assert.equal(updateSubmissionPhase("waiting_ai", sameDocument), "waiting_ai");
+  assert.equal(updateSubmissionPhase("waiting_ai", received), "idle");
+  assert.equal(updateSubmissionPhase("submitting", received), "idle");
+  assert.equal(updateSubmissionPhase("submitting", { ...received, submitted: true }), "idle");
+  assert.equal(updateSubmissionPhase("waiting_ai", { ...sameDocument, switched: true }), "idle");
 });
 
 test("拒绝理由可单独提交，编辑与移除后只冻结保留的反馈", async (t) => {

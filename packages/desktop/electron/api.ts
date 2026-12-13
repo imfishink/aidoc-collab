@@ -15,6 +15,8 @@ export interface DesktopEvent {
   opened: boolean;
   /** 本窗口发起的保存由 IPC 响应更新。 */
   local?: boolean;
+  /** 本窗口发起的提交已写入发件箱与审阅记录。 */
+  submitted?: boolean;
 }
 
 export interface DraftRequest {
@@ -54,6 +56,7 @@ export type T3Delivery =
   | { status: "failed" | "uncertain"; reason: string };
 
 export interface DesktopSubmission {
+  submissionId: string;
   outboxPath: string;
   delivery: T3Delivery;
 }
