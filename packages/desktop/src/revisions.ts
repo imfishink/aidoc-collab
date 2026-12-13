@@ -1,5 +1,5 @@
 import { createQuoteAnchor, resolveQuoteAnchor } from "@aidoc-collab/shared";
-import type { RevisionItem } from "@aidoc-collab/shared";
+import type { ReasonGroup, RevisionItem } from "@aidoc-collab/shared";
 import { diffChars } from "diff";
 
 export interface Range { start: number; end: number }
@@ -107,24 +107,38 @@ export function scanChanges(base: string, working: string, existing: RevisionIte
       proposedText: change.text,
       status: "pending",
       createdAt: matched?.item.createdAt ?? new Date().toISOString(),
-      ...(matched?.item.groupId ? { groupId: matched.item.groupId } : {}),
       ...(matched?.item.note !== undefined ? { note: matched.item.note } : {}),
     };
   });
   return [...changes, ...existing.filter(({ kind }) => kind === "comment")];
 }
 
-export function makeProjections(base: string, working: string) {
-  const toWorking = alignment(base, working);
-  const toBase = alignment(working, base);
-  return {
-    working(range: Range): Range {
-      return { start: toWorking(range.start, -1), end: toWorking(range.end, 1) };
-    },
-    base(range: Range): Range {
-      return { start: toBase(range.start, -1), end: toBase(range.end, 1) };
-    },
-  };
+export function individualHumanItems(items: RevisionItem[], groups: ReasonGroup[]) {
+  const reasons = new Map(groups.filter(({ author }) => author === "human").map(({ id, reason }) => [id, reason]));
+  return items.map(({ groupId, ...item }) => {
+    const reason = groupId ? reasons.get(groupId) : undefined;
+    const note = [...new Set([item.note, reason].filter(Boolean))].join("\n");
+    return note ? { ...item, note } : item;
+  });
+}
+
+function projectRange(range: Range, changes: readonly (readonly [Range, Range])[]): Range {
+  function project(position: number, edge: "start" | "end") {
+    let delta = 0;
+    for (const [source, target] of changes) {
+      if (position < source.start) break;
+      if (position === source.start) {
+        // A change at the edge of a selection belongs to the adjacent text.
+        if (source.start !== source.end || edge === "end") return target.start;
+      } else if (position < source.end) {
+        return edge === "start" ? target.start : target.end;
+      }
+      delta = target.end - source.end;
+    }
+    return position + delta;
+  }
+  const start = project(range.start, "start");
+  return { start, end: range.end > range.start ? Math.max(start, project(range.end, "end")) : start };
 }
 
 export function humanWorking(markdown: string, items: RevisionItem[]) {
@@ -134,6 +148,7 @@ export function humanWorking(markdown: string, items: RevisionItem[]) {
     return range ? [{ ...range, text: item.proposedText, id: item.id }] : [];
   }).sort((left, right) => left.start - right.start || left.end - right.end);
   const ranges = new Map<string, Range>();
+  const forward: [Range, Range][] = [];
   const parts: string[] = [];
   let cursor = 0;
   let offset = 0;
@@ -142,12 +157,19 @@ export function humanWorking(markdown: string, items: RevisionItem[]) {
     const unchanged = markdown.slice(cursor, change.start);
     offset += unchanged.length;
     parts.push(unchanged, change.text);
-    ranges.set(change.id, { start: offset, end: offset + change.text.length });
+    const range = { start: offset, end: offset + change.text.length };
+    ranges.set(change.id, range);
+    forward.push([change, range]);
     offset += change.text.length;
     cursor = change.end;
   }
   parts.push(markdown.slice(cursor));
-  return { markdown: parts.join(""), ranges };
+  const backward = forward.map(([base, working]) => [working, base] as const);
+  return {
+    markdown: parts.join(""), ranges,
+    toWorking: (range: Range) => projectRange(range, forward),
+    toBase: (range: Range) => projectRange(range, backward),
+  };
 }
 
 export function mapVisible(markdown: string, visible: string) {

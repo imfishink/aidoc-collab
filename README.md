@@ -25,21 +25,24 @@ aidoc open "./文稿.md"
 
 ```sh
 npm start -- --demo=ai     # AI 建议与同因联动
-npm start -- --demo=human  # 人工改字、纯批注与合并理由
+npm start -- --demo=human  # 人工改字、纯批注与拒绝反馈
 ```
 
 切换演示前请先退出正在运行的应用。
 
-## v1.4 审阅流程
+## v1.5 审阅流程
 
 1. 有待审的 AI 建议时，先逐条、逐组或批量采纳、拒绝。逐条或逐组拒绝时，可以填写理由，也可以留空直接回车。采纳结果立即写进原稿。
-2. 审完最后一处建议后，桌面端自动开放人工改字、插入、删除和批注。可把多处改动合并为同一理由，也可编辑或移除侧栏里的拒绝反馈。只有拒绝反馈时，同样可以「提交给 AI」。
+2. 审完最后一处建议后，桌面端自动开放人工改字、插入、删除和批注。每条人工修订和批注可单独填写理由。点击卡片上的「撤销」恢复该处原文，点击「删除」移除纯批注及其正文高亮。拒绝反馈可编辑、移除或单独提交。
+3. 正文与侧栏一起滚动，卡片尽量贴着对应的原文行，空间不足时依次向下排开。点击正文高亮或角标，可以定位并突出显示对应卡片。AI 的同因建议仍可整组采纳或拒绝。
 
 ### 文件通道
 
 把 [aidoc-collab Skill](skill/aidoc-collab/SKILL.md) 提供给 T3 Code 或其他可读写工作区的 AI 宿主。AI 按 Skill 投递建议到原稿同目录的 `.aidoc/inbox/<requestId>.json`，并为首次启动生成 `.aidoc/open/<uuid>.json`。桌面端打开原稿后会读取建议，并将已消费的请求移到 `inbox/processed/`。当前建议待审或拒绝反馈待提交时，新轮次会留在收件箱排队。若采纳导致排队建议的基准失效，界面会提示请 AI 基于最新原稿重投。
 
 点击顶栏「提交给 AI」后，`.aidoc/outbox/<submissionId>.json` 保存当轮修订、批注及 `submission.rejectedSuggestions` 的不可变快照，`.review.json` 同步保存正式提交记录并清空已提交的拒绝反馈。桌面端通过本机 `t3 thread send` 把提交 ID、文件路径和各类反馈条数发回已启用绑定的会话。点击状态按钮「已连 AI」或「离线」可查看、修改或解除 T3 绑定。也可以手动回会话，让 AI 读取提交文件。
+
+桌面端提交的人工修订和批注放在 `submission.ungrouped`，各自的理由保存在 `note`。打开含共用理由的旧草稿时，可在每条原分组卡片上编辑该理由。历史提交仍按原协议读取。
 
 ### MCP 通道
 
@@ -96,7 +99,7 @@ npm start -- --demo=human  # 人工改字、纯批注与合并理由
 npm run build      # 依次构建 shared、mcp-server、desktop
 npm run typecheck  # 检查三个工作区的 TypeScript
 AIDOC_HEADLESS=1 npm test         # 三个工作区的测试，含桌面端桥接检查
-AIDOC_HEADLESS=1 npm run test:e2e # Electron 冷启动、关窗恢复、MCP、文件通道与 T3 回传
+AIDOC_HEADLESS=1 npm run test:e2e # Electron 审阅交互、锚点重排、草稿恢复、MCP、文件通道与 T3 回传
 ```
 
 桌面端测试需要图形桌面与本机回环连接，使用独立的临时文档、桥接文件和 Electron 配置目录。伴生文件的 JSON Schema 可从 `@aidoc-collab/shared/review-document.schema.json` 读取。

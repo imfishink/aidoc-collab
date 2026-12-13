@@ -10,6 +10,7 @@ import {
   BRIDGE_ROUTES, createQuoteAnchor, getAidocInboxDir, getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown,
 } from "@aidoc-collab/shared";
 import { selectText } from "./select-text.mjs";
+import { assertRail } from "./assert-rail.mjs";
 import { createMockT3 } from "../test/mock-t3.mjs";
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
@@ -101,7 +102,6 @@ async function verifyBridge() {
     assert.equal(await page.locator(".toolbar [aria-haspopup=dialog]").count(), 1);
     assert.equal(await page.locator(".toolbar .file-control").count(), 1);
     assert.equal(await page.getByRole("button", { name: "打开本地文件", exact: true }).count(), 0);
-    assert.equal(await page.locator(".panel-footer").count(), 0);
     assert.deepEqual(await get(BRIDGE_ROUTES.health), { ok: true });
     assert.equal((await fetch(origin + BRIDGE_ROUTES.state)).status, 401);
     const open = await post(BRIDGE_ROUTES.openSession, { filePath, waitId: "wait-verify" });
@@ -121,25 +121,22 @@ async function verifyBridge() {
     await selectText(page, "第一句可以写得更直接。");
     await page.keyboard.insertText("开门见山。");
     await page.locator(".article .revision.added").filter({ hasText: "开门见山" }).waitFor();
-    assert.equal(await page.locator(".panel-footer").count(), 0);
     await selectText(page, "第二句保留为批注。");
     await page.getByRole("button", { name: "仅批注" }).click();
     await page.locator(".article .revision.commented").waitFor();
-    await page.getByRole("checkbox", { name: "勾选改字" }).check();
-    await page.getByRole("checkbox", { name: "勾选纯批注" }).check();
-    await page.getByRole("button", { name: /^合并为同一理由/ }).click();
-    await page.getByRole("textbox", { name: "共用理由" }).fill("把要说的事提前。");
+    assert.equal(await page.getByRole("checkbox").count(), 0);
+    await page.getByRole("textbox", { name: "填写改字理由" }).fill("把要说的事提前。");
+    await page.getByRole("textbox", { name: "填写纯批注理由" }).fill("这里保持原样。");
     assert.equal(await page.getByRole("textbox", { name: "给 AI 留言" }).count(), 0);
     const submit = page.getByRole("button", { name: "提交给 AI (2)", exact: true });
     assert.equal(await submit.count(), 1);
-    assert.equal(await page.locator(".panel-footer button").count(), 1);
     await submit.click();
     await page.getByText("已提交，AI 正在排队处理", { exact: true }).waitFor();
     const event = events.find(({ type }) => type === "human_submitted");
     assert.equal(event.waitId, "wait-verify");
-    assert.equal(event.submission.groups[0].group.reason, "把要说的事提前。");
-    assert.equal(event.submission.groups[0].changes.length, 1);
-    assert.equal(event.submission.groups[0].comments.length, 1);
+    assert.deepEqual(event.submission.groups, []);
+    assert.deepEqual(event.submission.ungrouped.changes.map(({ note }) => note), ["把要说的事提前。"]);
+    assert.deepEqual(event.submission.ungrouped.comments.map(({ note }) => note), ["这里保持原样。"]);
     assert.equal(event.note, undefined);
     assert.equal(await readFile(filePath, "utf8"), raw);
     const state = await get(route);
@@ -238,7 +235,7 @@ async function verifyBridge() {
     await connected.click();
     await page.getByRole("button", { name: "解除绑定", exact: true }).click();
     await page.getByRole("button", { name: "离线", exact: true }).waitFor();
-    console.log("离线打开、桥接、混合修订、合并、回传、历史和逐条采纳／拒绝均通过。");
+    console.log("离线打开、桥接、混合修订、独立理由、回传、历史和逐条采纳／拒绝均通过。");
     console.log("只读状态、outbox、T3 绑定与队列回执、inbox 实时更新与版本冲突提示均通过。");
   } finally {
     socket.close();
@@ -249,7 +246,7 @@ async function verifyBridge() {
 async function verifyArticleFits(page) {
   const visible = await page.locator(".article > :last-child").evaluate((paragraph) => {
     const body = paragraph.getBoundingClientRect();
-    const viewport = paragraph.closest(".editor-shell").getBoundingClientRect();
+    const viewport = paragraph.closest(".workspace").getBoundingClientRect();
     return body.top >= viewport.top && body.bottom <= viewport.bottom;
   });
   assert.equal(visible, true, "整篇演示原文应显示到最后一段");
@@ -282,6 +279,7 @@ async function screenshots() {
   await mkdir(screenshotDir, { recursive: true });
   const ai = await launch("ai");
   try {
+    await ai.page.setViewportSize({ width: 1440, height: 960 });
     await ai.page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
     const a = ai.page.locator(".article .revision-badge").filter({ hasText: /^A$/u });
     const b = ai.page.locator(".article .revision-badge").filter({ hasText: /^B$/u });
@@ -289,10 +287,15 @@ async function screenshots() {
     await a.first().click();
     await ai.page.getByRole("button", { name: "整组拒绝" }).click();
     await ai.page.getByRole("textbox", { name: "拒绝理由" }).waitFor();
+    await ai.page.locator(".workspace").evaluate((stage) => { stage.scrollTop = 0; });
     await ai.page.mouse.move(18, 110);
     assert.equal(await ai.page.locator(".article .revision-widget.hot[data-target=A]").count(), 2);
     assert.equal(await ai.page.locator(".article .revision.hot[data-target=B]").count(), 0);
     assert.ok(await ai.page.locator(".revision-outlines > span").count() >= 2);
+    await assertRail(ai.page, [
+      ["A", '.article .revision.removed[data-revision="ai-1"]'],
+      ["B", '.article .revision.removed[data-revision="ai-2"]'],
+    ], { exact: true });
     await verifyToolbarLabels(ai.page);
     await verifyArticleFits(ai.page);
     await ai.page.screenshot({ path: join(screenshotDir, "01-AI建议与方案A联动态.png") });
@@ -300,11 +303,20 @@ async function screenshots() {
 
   const human = await launch("human");
   try {
-    await human.page.getByRole("textbox", { name: "共用理由" }).waitFor();
-    await human.page.getByRole("heading", { name: "拒绝反馈 (1)" }).waitFor();
+    await human.page.setViewportSize({ width: 1440, height: 960 });
+    await human.page.getByRole("textbox", { name: "填写改字理由" }).waitFor();
+    await human.page.getByRole("heading", { name: "拒绝反馈" }).waitFor();
+    assert.equal(await human.page.getByRole("button", { name: "撤销", exact: true }).count(), 1);
+    assert.equal(await human.page.getByRole("button", { name: "删除", exact: true }).count(), 1);
+    assert.equal(await human.page.getByRole("checkbox").count(), 0);
     assert.equal(await human.page.getByRole("button", { name: "提交给 AI (3)" }).isEnabled(), true);
     assert.equal(await human.page.locator(".article .revision.commented").count(), 1);
     assert.equal(await human.page.locator(".article .revision.added").count(), 1);
+    await assertRail(human.page, [
+      ["human-1", '.article [data-revision="human-1"] .revision.removed'],
+      ["human-2", '.article .revision.commented[data-revision="human-2"]'],
+      ["demo-rejection", '.article .rejected-anchor[data-revision="demo-rejection"]'],
+    ], { exact: true });
     await verifyToolbarLabels(human.page);
     await verifyArticleFits(human.page);
     await human.page.screenshot({ path: join(screenshotDir, "02-人类混合修订与合并理由态.png") });

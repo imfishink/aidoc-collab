@@ -10,7 +10,8 @@ import { MessageSquarePlus } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { GROUP_COLOR_PALETTE } from "@aidoc-collab/shared";
 import type { ReasonGroup, RevisionItem } from "@aidoc-collab/shared";
-import { makeProjections, mapVisible, revisionRange, updateRaw } from "./revisions";
+import { mapVisible, revisionRange, updateRaw } from "./revisions";
+import type { humanWorking } from "./revisions";
 import type { Range } from "./revisions";
 
 interface Props {
@@ -18,7 +19,8 @@ interface Props {
   markdown: string;
   items: RevisionItem[];
   groups: ReasonGroup[];
-  humanRanges: Map<string, Range> | undefined;
+  humanView: ReturnType<typeof humanWorking> | undefined;
+  feedbackAnchors: { id: string; range: Range }[];
   editable: boolean;
   active: string | null;
   onHover: (target: string | null) => void;
@@ -28,7 +30,7 @@ interface Props {
 }
 
 export function itemTarget(item: RevisionItem) {
-  return item.groupId ?? item.id;
+  return (item.author === "ai" ? item.groupId : undefined) ?? item.id;
 }
 
 const revisionKey = new PluginKey<DecorationSet>("aidoc-revisions");
@@ -100,28 +102,29 @@ function viewMap(doc: ProseMirrorNode, markdown: string) {
 
 function decorations(editor: Editor, props: Props) {
   const doc = editor.state.doc;
-  if (!props.items.length) return DecorationSet.empty;
+  if (!props.items.length && !props.feedbackAnchors.length) return DecorationSet.empty;
   const map = viewMap(doc, props.markdown);
-  const projections = makeProjections(props.base, props.markdown);
   const list: Decoration[] = [];
+  function inline(span: Range, kind: string, id: string, target: string, color: string) {
+    const spans = map.spans(span);
+    for (const { from, to } of spans) {
+      list.push(Decoration.inline(from, to, {
+        class: "revision " + kind + (props.active === target ? " hot" : ""),
+        style: "--reason-color:" + color,
+        "data-revision": id,
+        "data-target": target,
+      }));
+    }
+    return spans.length > 0;
+  }
   for (const [index, item] of props.items.entries()) {
     const range = revisionRange(props.base, item);
     if (!range) continue;
-    const group = props.groups.find(({ id }) => id === item.groupId);
+    const group = item.author === "ai" ? props.groups.find(({ id }) => id === item.groupId) : undefined;
     const color = group ? GROUP_COLOR_PALETTE[group.color] : "#9AA0AC";
     const label = group?.label ?? String(index + 1);
     const target = itemTarget(item);
     const hot = props.active === target;
-    const inline = (span: Range, kind: string) => {
-      for (const { from, to } of map.spans(span)) {
-        list.push(Decoration.inline(from, to, {
-          class: "revision " + kind + (hot ? " hot" : ""),
-          style: "--reason-color:" + color,
-          "data-revision": item.id,
-          "data-target": target,
-        }));
-      }
-    };
     const widget = (point: number, text: string, kind: string, badge: boolean, side: number) => {
       const content = document.createElement("span");
       content.className = "revision-widget" + (hot ? " hot" : "");
@@ -149,23 +152,35 @@ function decorations(editor: Editor, props: Props) {
     };
 
     if (item.kind === "comment") {
-      const selected = props.humanRanges ? projections.working(range) : range;
-      inline(selected, "commented");
+      const selected = props.humanView?.toWorking(range) ?? range;
+      inline(selected, "commented", item.id, target, color);
       widget(map.point(selected.end, -1), "", "", true, 1);
-    } else if (props.humanRanges) {
-      const proposed = props.humanRanges.get(item.id);
+    } else if (props.humanView) {
+      const proposed = props.humanView.ranges.get(item.id);
       if (!proposed) continue;
       if (item.originalText) {
         widget(map.point(proposed.start, 1), item.originalText, "removed", !item.proposedText, -1);
       }
       if (item.proposedText) {
-        inline(proposed, "added");
+        inline(proposed, "added", item.id, target, color);
         widget(map.point(proposed.end, -1), "", "", true, 1);
       }
     } else {
-      if (item.kind !== "insert") inline(range, "removed");
+      if (item.kind !== "insert") inline(range, "removed", item.id, target, color);
       widget(map.point(range.end, -1), item.proposedText, "added", true, 1);
     }
+  }
+  for (const { id, range } of props.feedbackAnchors) {
+    const color = "#a38e7d";
+    if (inline(range, "rejected-anchor", id, id, color)) continue;
+    const marker = document.createElement("button");
+    marker.type = "button";
+    marker.className = "revision-widget rejection-marker";
+    marker.dataset.revision = id;
+    marker.dataset.target = id;
+    marker.style.setProperty("--reason-color", color);
+    marker.setAttribute("aria-label", "定位拒绝反馈");
+    list.push(Decoration.widget(map.point(range.start, 1), marker, { key: id, side: 1 }));
   }
   return DecorationSet.create(doc, list);
 }
@@ -213,6 +228,24 @@ export function DocEditor(props: Props) {
   const outlines = useRef<HTMLDivElement>(null);
   const canonical = useRef("");
   const [selection, setSelection] = useState<(Range & { left: number; top: number }) | null>(null);
+
+  function updateSelection(editor: Editor) {
+    const { from, to, head, empty } = editor.state.selection;
+    if (empty || !live.current.editable) {
+      setSelection(null);
+      return;
+    }
+    const range = viewMap(editor.state.doc, raw.current).source(from, to);
+    const viewport = editor.view.dom.closest(".workspace")?.getBoundingClientRect();
+    const start = editor.view.coordsAtPos(from);
+    const coordinates = viewport && start.top < viewport.top ? editor.view.coordsAtPos(head) : start;
+    const top = viewport?.top ?? 0;
+    const bottom = viewport?.bottom ?? window.innerHeight;
+    setSelection(range && coordinates.bottom >= top && coordinates.top < bottom
+      ? { ...range, left: Math.min(coordinates.left, window.innerWidth - 122), top: Math.max(coordinates.top - 39, top + 4) }
+      : null);
+  }
+
   const editor = useEditor({
     extensions: [StarterKit.configure({ link: { openOnClick: false }, trailingNode: false }), Markdown, Revisions],
     content: props.markdown,
@@ -228,14 +261,7 @@ export function DocEditor(props: Props) {
       live.current.onChange(nextRaw);
     },
     onSelectionUpdate({ editor }) {
-      const { from, to, empty } = editor.state.selection;
-      if (empty || !live.current.editable) {
-        setSelection(null);
-        return;
-      }
-      const range = viewMap(editor.state.doc, raw.current).source(from, to);
-      const coordinates = editor.view.coordsAtPos(from);
-      setSelection(range ? { ...range, left: Math.min(coordinates.left, window.innerWidth - 122), top: Math.max(coordinates.top - 39, 89) } : null);
+      updateSelection(editor);
     },
   }, []);
 
@@ -270,8 +296,17 @@ export function DocEditor(props: Props) {
     return () => observer.disconnect();
   }, [editor]);
 
+  useLayoutEffect(() => {
+    const workspace = outlines.current?.closest(".workspace");
+    if (!editor || !workspace) return;
+    const reposition = () => {
+      if (editor.isFocused) updateSelection(editor);
+    };
+    workspace.addEventListener("scroll", reposition);
+    return () => workspace.removeEventListener("scroll", reposition);
+  }, [editor]);
+
   return <div className="editor-shell"
-    onScroll={() => setSelection(null)}
     onMouseOver={(event) => {
       if (!(event.target instanceof HTMLElement)) return;
       const badge = event.target.closest<HTMLElement>(".revision-badge");
@@ -281,12 +316,11 @@ export function DocEditor(props: Props) {
       if (event.target instanceof HTMLElement && event.target.closest(".revision-badge")) props.onHover(null);
     }}
     onMouseDown={(event) => {
-      if (event.target instanceof HTMLElement && event.target.closest(".revision-badge")) event.preventDefault();
+      if (event.target instanceof HTMLElement && event.target.closest(".revision-badge, .rejection-marker")) event.preventDefault();
     }}
     onClick={(event) => {
       if (!(event.target instanceof HTMLElement)) return;
-      const badge = event.target.closest<HTMLElement>(".revision-badge");
-      const target = badge?.parentElement?.dataset.target;
+      const target = event.target.closest<HTMLElement>("[data-target]")?.dataset.target;
       if (target) props.onFocusGroup(target);
     }}>
     <EditorContent editor={editor} />
@@ -295,9 +329,10 @@ export function DocEditor(props: Props) {
       style={{ left: selection.left, top: selection.top }}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
-        props.onComment(makeProjections(props.base, raw.current).base(selection));
+        props.onComment(props.humanView?.toBase(selection) ?? selection);
         setSelection(null);
-        editor?.commands.blur();
+        editor?.view.dom.blur();
+        window.getSelection()?.removeAllRanges();
       }}>
       <MessageSquarePlus size={15} /> 仅批注
     </button>}

@@ -18,6 +18,7 @@ import {
 } from "@aidoc-collab/shared";
 import { _electron } from "playwright-core";
 import { selectText } from "../packages/desktop/scripts/select-text.mjs";
+import { assertRail } from "../packages/desktop/scripts/assert-rail.mjs";
 import { createMockT3 } from "../packages/desktop/test/mock-t3.mjs";
 
 const desktopDir = fileURLToPath(new URL("../packages/desktop/", import.meta.url));
@@ -163,11 +164,10 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       await selectText(page, aside);
       await page.getByRole("button", { name: "仅批注" }).click();
       await page.locator(".article .revision.commented").waitFor();
-      await page.getByRole("checkbox", { name: "勾选改字" }).check();
-      await page.getByRole("checkbox", { name: "勾选纯批注" }).check();
-      await page.getByRole("button", { name: /^合并为同一理由/u }).click();
       const reason = "先把结论说清楚，再邀请读者判断。";
-      await page.getByRole("textbox", { name: "共用理由" }).fill(reason);
+      const commentReason = "让读者自己判断。";
+      await page.getByRole("textbox", { name: "填写改字理由" }).fill(reason);
+      await page.getByRole("textbox", { name: "填写纯批注理由" }).fill(commentReason);
       assert.ok(waiting, "未点击提交前 MCP 调用应继续等待");
       await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).click();
       const answer = await Promise.race([opening,
@@ -176,20 +176,18 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(answer.status, "submitted");
       assert.equal(answer.source, "bridge");
       assert.equal(answer.filePath, filePath);
-      assert.deepEqual(answer.submission.ungrouped, { changes: [], comments: [] });
       assert.equal(answer.submission.versionId, "v3");
       assert.equal(answer.submission.markdown, markdown);
-      assert.equal(answer.submission.groups.length, 1);
-      const [{ group, changes, comments }] = answer.submission.groups;
-      assert.equal(group.reason, reason);
+      assert.deepEqual(answer.submission.groups, []);
+      const { changes, comments } = answer.submission.ungrouped;
       assert.equal(changes.length, 1);
       assert.equal(comments.length, 1);
       assert.equal(changes[0].kind, "edit");
-      assert.equal(changes[0].groupId, group.id);
+      assert.equal(changes[0].note, reason);
       assert.equal(changes[0].originalText, originalLead);
       assert.equal(changes[0].proposedText, edited);
       assert.equal(comments[0].kind, "comment");
-      assert.equal(comments[0].groupId, group.id);
+      assert.equal(comments[0].note, commentReason);
       assert.equal(comments[0].anchor.exact, aside);
       assert.equal(comments[0].proposedText, "");
       await page.getByText("已提交给 AI", { exact: true }).waitFor();
@@ -223,7 +221,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.deepEqual(persisted.versions.map(({ id, markdown }) => [id, markdown]), [
         ["v1", markdown], ["v2", markdown], ["v3", markdown], ["v4", markdown], ["v5", finalMarkdown],
       ]);
-      assert.deepEqual(persisted.versions[2].groups, [group]);
+      assert.deepEqual(persisted.versions[2].groups, []);
       assert.deepEqual(persisted.versions[2].items, [...changes, ...comments]);
       assert.deepEqual(persisted.versions[3].groups[0].humanFeedback, feedback);
       assert.deepEqual(persisted.versions[3].items.map(({ id, status }) => [id, status]), [
@@ -562,6 +560,118 @@ async function closeLastWindow(electron, page) {
   assert.deepEqual(await exit, [0, null]);
 }
 
+test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点与草稿一致", { timeout: 50_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  const sidecar = getReviewSidecarPath(filePath);
+  const later = "保留这一条批注。";
+  const original = `# 核对锚点\n\n${lead}${aside}\n\n${closing}\n\n${later}\n`;
+  await writeFile(filePath, original);
+  await withDesktop(setup, async (page) => {
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await withClient(setup, async (client) => {
+      function suggestion(id, text, proposed) {
+        const start = original.indexOf(text);
+        return { ...edit("anchor-" + id, id, text, proposed), anchor: createQuoteAnchor(original, start, start + text.length) };
+      }
+      await call(client, "start_review", {
+        filePath,
+        groups: [reasonGroup("B", "cyan", "调整提问", "给读者一个问题。"), reasonGroup("A", "orange", "缩短开头", "先说结论。")],
+        items: [suggestion("B", aside, "读者会怎么判断？"), suggestion("A", lead, "先说结论。")],
+      });
+      const aiAnchors = [
+        ["A", '.article .removed[data-revision="anchor-A"]'],
+        ["B", '.article .removed[data-revision="anchor-B"]'],
+      ];
+      await assertRail(page, aiAnchors);
+      const b = page.locator('.reason-card[data-target="B"]');
+      const beforeExpansion = (await b.boundingBox()).y;
+      await page.locator('.reason-card[data-target="A"]').getByRole("button", { name: "拒绝", exact: true }).click();
+      await page.getByRole("textbox", { name: "拒绝理由" }).waitFor();
+      await assertRail(page, aiAnchors);
+      assert.ok((await b.boundingBox()).y > beforeExpansion);
+      await page.setViewportSize({ width: 850, height: 565 });
+      await assertRail(page, aiAnchors);
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
+
+      for (const [before, after] of [[closing.slice(0, -1), "演示用法"], [lead.slice(0, -1), "开门见山"]]) {
+        await selectText(page, before);
+        await page.keyboard.insertText(after);
+        await page.locator(".article .revision.added").filter({ hasText: after }).waitFor();
+      }
+      for (const quote of [aside, later]) {
+        await selectText(page, quote);
+        await page.getByRole("button", { name: "仅批注" }).click();
+        const comment = page.locator(".article .revision.commented").filter({ hasText: quote });
+        await comment.waitFor();
+        await page.waitForFunction((id) => document.activeElement?.dataset.note === id, await comment.getAttribute("data-revision"));
+      }
+      const edits = page.locator(".human-card");
+      const first = edits.filter({ hasText: "开门见山" });
+      const preserved = edits.filter({ hasText: later });
+      const preservedId = await preserved.getAttribute("data-target");
+      const mark = page.locator(`.article .commented[data-revision="${preservedId}"]`);
+      const article = page.locator(".article");
+      const workspace = page.locator(".workspace");
+      const stageTop = await workspace.evaluate((stage) => stage.getBoundingClientRect().top);
+      await first.getByRole("textbox").fill(Array.from({ length: 17 }, () => "多行理由验证扩展。").join("\n"));
+      await workspace.evaluate((stage) => { stage.scrollTop = 0; });
+      const originalTop = (await mark.boundingBox()).y;
+      assert.ok(originalTop > stageTop && originalTop < 565, "点击前批注原文应在视口内");
+      assert.ok((await preserved.boundingBox()).y > 565, "多行理由应把后续卡片推到视口外");
+      await mark.click();
+      await page.waitForFunction((id) => {
+        const item = [...document.querySelectorAll(".reason-card.focused")].find((node) => node.dataset.target === id);
+        const stage = document.querySelector(".workspace");
+        if (!item || stage.scrollTop < 100) return false;
+        const { top, bottom } = item.getBoundingClientRect();
+        return top >= stage.getBoundingClientRect().top && bottom <= stage.getBoundingClientRect().bottom;
+      }, preservedId);
+      assert.ok((await mark.boundingBox()).y < originalTop - 100, "正文应跟随卡片共用的滚动容器");
+      assert.equal(await page.getByRole("checkbox").count(), 0);
+      assert.equal(await page.getByRole("button", { name: /合并为同一理由/u }).count(), 0);
+      await page.getByRole("button", { name: "提交给 AI (4)", exact: true }).waitFor();
+
+      const deleted = edits.filter({ hasText: aside });
+      const deletedId = await deleted.getAttribute("data-target");
+      await deleted.getByRole("button", { name: "删除", exact: true }).click();
+      await page.getByRole("button", { name: "提交给 AI (3)", exact: true }).waitFor();
+      assert.equal(await page.locator(`.article [data-revision="${deletedId}"]`).count(), 0);
+      assert.match(await article.innerText(), new RegExp(aside, "u"));
+
+      const undoneId = await first.getAttribute("data-target");
+      await first.getByRole("button", { name: "撤销", exact: true }).click();
+      await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).waitFor();
+      await page.getByText("草稿已保存", { exact: true }).waitFor();
+      assert.equal(await first.count(), 0);
+      assert.equal(await page.locator(`.article [data-revision="${undoneId}"]`).count(), 0);
+      assert.match(await article.innerText(), new RegExp(lead, "u"));
+      assert.doesNotMatch(await article.innerText(), /开门见山/u);
+      assert.equal(await mark.textContent(), later);
+      const persisted = await readJson(sidecar);
+      assert.deepEqual(persisted.activeItems.map(({ originalText, proposedText }) => [originalText, proposedText]), [
+        [closing.slice(0, -1), "演示用法"], [later, ""],
+      ]);
+      assert.equal(await readFile(filePath, "utf8"), original);
+      const remaining = persisted.activeItems[0].id;
+      await assertRail(page, [
+        [remaining, `.article [data-revision="${remaining}"] .revision.removed`],
+        [preservedId, `.article .commented[data-revision="${preservedId}"]`],
+      ]);
+    });
+  });
+  await withDesktop(setup, async (page) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", { filePath });
+      await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).waitFor();
+      assert.equal(await page.locator(".article .revision.commented").textContent(), later);
+      assert.match(await page.locator(".article").innerText(), new RegExp(lead, "u"));
+      assert.doesNotMatch(await page.locator(".article").innerText(), /开门见山/u);
+    });
+  });
+});
+
 test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人工草稿也可重开", { timeout: 50_000 }, async (t) => {
   const setup = await fixture(t);
   const { filePath, discovery, mockT3 } = setup;
@@ -612,7 +722,10 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       await page.getByRole("button", { name: "取消", exact: true }).click();
       await page.getByRole("button", { name: "拒绝", exact: true }).click();
       await page.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
-      await page.getByRole("heading", { name: "拒绝反馈 (1)" }).waitFor();
+      await page.getByRole("heading", { name: "拒绝反馈" }).waitFor();
+      const feedbackCard = page.locator(".rejected-card");
+      const feedbackId = await feedbackCard.getAttribute("data-target");
+      await assertRail(page, [[feedbackId, ".article .rejected-anchor"]], { exact: true });
       assert.equal(await page.locator(".article").getAttribute("contenteditable"), "true");
       await page.getByRole("button", { name: "编辑理由", exact: true }).click();
       await page.getByRole("textbox", { name: "编辑拒绝理由" }).fill(updatedReason);

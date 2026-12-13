@@ -221,11 +221,15 @@ test("新一轮先排队，待拒绝反馈提交后用未变的正文安全消�
   await mkdir(inbox, { recursive: true });
   const incoming = await writeRequest(inbox, request);
   let latest;
+  let consumed;
   let operations = Promise.resolve();
   const watcher = watchInbox(filePath, {
     pollMs: 60_000,
     queue: (task) => (operations = operations.then(task)),
-    onScan: (_path, scan) => { latest = scan; },
+    onScan: (_path, scan) => {
+      latest = scan;
+      if (scan.review) consumed = scan.review;
+    },
     onError: (error) => assert.fail(error),
   });
   t.after(watcher.stop);
@@ -236,9 +240,9 @@ test("新一轮先排队，待拒绝反馈提交后用未变的正文安全消�
   assert.ok((await stat(incoming)).isFile());
   await submitHuman(rejected, { groups: [], items: [] });
   watcher.schedule();
-  await eventually(() => latest?.review?.processedRequestIds?.includes(request.requestId));
+  await eventually(() => consumed?.processedRequestIds?.includes(request.requestId));
   assert.equal(latest.queued, 0);
-  assert.deepEqual(pendingAiSuggestions(latest.review).map(({ id }) => id), ["next-round"]);
+  assert.deepEqual(pendingAiSuggestions(consumed).map(({ id }) => id), ["next-round"]);
   await assert.rejects(stat(incoming), { code: "ENOENT" });
 });
 

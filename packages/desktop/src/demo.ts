@@ -31,10 +31,10 @@ const stamp = "2026-12-13T09:00:00.000Z";
 const fileName = "口播稿_初稿.md";
 const demoPath = "/演示/" + fileName;
 
-function item(id: string, groupId: string, author: RevisionItem["author"], kind: RevisionItem["kind"], originalText: string, proposedText = ""): RevisionItem {
+function item(id: string, groupId: string | undefined, author: RevisionItem["author"], kind: RevisionItem["kind"], originalText: string, proposedText = ""): RevisionItem {
   const start = demoMarkdown.indexOf(originalText);
   return {
-    id, groupId, author, kind,
+    id, ...(groupId ? { groupId } : {}), author, kind,
     anchor: createQuoteAnchor(demoMarkdown, start, start + originalText.length),
     originalText, proposedText, status: "pending", createdAt: stamp,
   };
@@ -43,19 +43,24 @@ function item(id: string, groupId: string, author: RevisionItem["author"], kind:
 export function demoSession(mode: "ai" | "human"): DesktopSession {
   const initial = createInitialReviewFile(demoPath, demoMarkdown);
   if (mode === "human") {
-    const groups: ReasonGroup[] = [{
-      id: "human-demo-A", label: "A", color: "orange", author: "human",
-      title: "合并理由", reason: "改成录口播时自然会说的句子，把讲过的铺垫顺手压短。", createdAt: stamp,
-    }];
+    const rejected = item("ai-3", "A", "ai", "edit", "总而言之，这是一个里程碑式的变革。", "说到底，这次改动确实省事。");
+    const archived = pushVersionSnapshot(initial, {
+      author: "ai", summary: "AI 建议", markdown: demoMarkdown,
+      groups: [{ id: "A", label: "A", color: "orange", author: "ai", title: "去 AI 味，改成口语", reason: "换成口播表达。", createdAt: stamp }],
+      items: [{ ...rejected, status: "rejected" }],
+    });
     const items = [
-      item("human-1", "human-demo-A", "human", "edit", "众所周知，这款工具在效率提升方面表现卓越。", "说白了，这工具用起来是真的快。"),
-      item("human-2", "human-demo-A", "human", "comment", "接下来让我们一起深入探讨一下具体细节。"),
+      { ...item("human-1", undefined, "human", "edit", "众所周知，这款工具在效率提升方面表现卓越。", "说白了，这工具用起来是真的快。"),
+        note: "改成录口播时自然会说的句子。" },
+      { ...item("human-2", undefined, "human", "comment", "好的口播读起来像聊天。"),
+        note: "这里可以补一个和朋友说话的例子。" },
     ];
     return { review: {
-      ...initial, activeGroups: groups, activeItems: items,
+      ...pushVersionSnapshot(archived, { author: "human", summary: "拒绝 1 处修订", markdown: demoMarkdown, groups: [], items: [] }),
+      activeItems: items,
       pendingRejections: [{
-        id: "demo-rejection", itemId: "ai-3", groupId: "A", groupTitle: "去 AI 味，改成口语",
-        originalText: "总而言之，这是一个里程碑式的变革。", proposedText: "说到底，这次改动确实省事。",
+        id: "demo-rejection", itemId: rejected.id, groupId: "A", groupTitle: "去 AI 味，改成口语",
+        originalText: rejected.originalText, proposedText: rejected.proposedText,
         reason: "这段讲的是说话节奏，改成省事会偏离重点。", rejectedAt: stamp,
       }],
     }, waitId: "human-demo" };
@@ -76,7 +81,7 @@ export function demoSession(mode: "ai" | "human"): DesktopSession {
   ];
   const items = [
     item("ai-1", "A", "ai", "edit", "众所周知，这款工具在效率提升方面表现卓越。", "说白了，这工具用起来是真的快。"),
-    item("ai-2", "B", "ai", "delete", "接下来让我们一起深入探讨一下具体细节。"),
+    item("ai-2", "B", "ai", "delete", "想象对面坐着一位朋友，再想想你会怎么把这件事讲给他听。"),
     item("ai-3", "A", "ai", "edit", "总而言之，这是一个里程碑式的变革。", "说到底，这次改动确实省事。"),
   ];
   return {
