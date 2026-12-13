@@ -107,10 +107,13 @@ export async function connectDesktop(signal: AbortSignal): Promise<BridgeAddress
 
 async function launchDesktop(): Promise<BridgeAddress | undefined> {
   const options = { detached: true, stdio: "ignore" } as const;
+  const env = { ...process.env };
+  // 当前会话只通过鉴权后的打开请求传递。
+  delete env.T3CODE_THREAD_ID;
   const command = process.env.AIDOC_DESKTOP_LAUNCH_CMD;
   let child;
   if (command) {
-    child = spawn(command, { ...options, shell: true });
+    child = spawn(command, { ...options, shell: true, env });
   } else {
     const desktop = new URL("../../desktop/", import.meta.url);
     const requireDesktop = createRequire(new URL("package.json", desktop));
@@ -118,7 +121,6 @@ async function launchDesktop(): Promise<BridgeAddress | undefined> {
       const entry = requireDesktop("./package.json").main as string;
       const electron = requireDesktop("electron") as string;
       await Promise.all([access(new URL(entry, desktop)), access(new URL("dist/index.html", desktop))]);
-      const env = { ...process.env };
       delete env.ELECTRON_RUN_AS_NODE;
       child = spawn(electron, [fileURLToPath(desktop)], { ...options, env });
     } catch {

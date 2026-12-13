@@ -19,7 +19,7 @@ import {
   summarizeHumanSubmission,
   validateInboxRequest,
 } from "@aidoc-collab/shared";
-import type { BridgeOpenSessionRequest, ReasonGroup, ReviewDocumentFile, RevisionItem } from "@aidoc-collab/shared";
+import type { BridgeOpenSessionRequest, ReasonGroup, RejectedSuggestionFeedback, ReviewDocumentFile, RevisionItem } from "@aidoc-collab/shared";
 import { startMockBridge } from "./mock-bridge.js";
 
 const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -47,6 +47,11 @@ const aiGroup = {
 } satisfies ReasonGroup;
 const aiItem = { ...humanChange, id: "ai-1", author: "ai", groupId: aiGroup.id } satisfies RevisionItem;
 const suggestions = { groups: [aiGroup], items: [aiItem], summary: "统一口吻" };
+const rejection = {
+  id: "feedback-1", itemId: aiItem.id, groupId: aiGroup.id, groupTitle: aiGroup.title,
+  originalText: aiItem.originalText, proposedText: aiItem.proposedText,
+  reason: "保留原稿的语气", rejectedAt: createdAt,
+} satisfies RejectedSuggestionFeedback;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -224,6 +229,25 @@ test("没有提交索引时只从同一文档的正式发件记录恢复", { tim
   await assert.rejects(access(sidecarPath), { code: "ENOENT" });
 });
 
+test("get_submission 保留仅含拒绝理由的提交", { timeout: 5_000 }, async (t) => {
+  const { filePath, startClient } = await fixture(t);
+  const review = { ...createInitialReviewFile(filePath, markdown), pendingRejections: [rejection] };
+  const record = createSubmissionRecord({
+    ...formalSubmission(filePath, 1),
+    submission: summarizeHumanSubmission(review),
+  });
+  const path = getOutboxSubmissionPath(filePath, record.submissionId);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, JSON.stringify({ schemaVersion: 1, ...record }));
+  const client = await startClient();
+  const output = content(await client.callTool({
+    name: "get_submission", arguments: { filePath, submissionId: record.submissionId },
+  }));
+  assert.equal(output.source, "outbox");
+  assert.deepEqual(output.submission, record.submission);
+  assert.match(String(output.message), /0 条改动、0 条批注、1 条拒绝反馈/);
+});
+
 test("优先读取桥接已冻结的正式提交", { timeout: 5_000 }, async (t) => {
   const { filePath, discoveryPath, sidecarPath, startClient } = await fixture(t);
   const record = formalSubmission(filePath, 1);
@@ -324,7 +348,7 @@ test("显式等待提交时发送递增心跳并只处理匹配的文件与 wait
   });
   const request = await opened.promise;
   await heartbeats.promise;
-  const submission = summarizeHumanSubmission(humanDraft(filePath));
+  const submission = summarizeHumanSubmission({ ...humanDraft(filePath), pendingRejections: [rejection] });
   assert.ok(request.waitId);
   assert.equal(request.t3ThreadId, "mcp:launch:wait-review");
   assert.equal(request.t3ThreadTitle, "等待提交");

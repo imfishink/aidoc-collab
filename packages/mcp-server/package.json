@@ -4,9 +4,10 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "aidoc-collab-mcp": "./dist/cli.js"
+    "aidoc-collab-mcp": "./dist/cli.js",
+    "aidoc": "./bin/aidoc"
   },
-  "files": ["dist"],
+  "files": ["dist", "bin"],
   "engines": {
     "node": ">=22.13.0"
   },

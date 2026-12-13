@@ -51,7 +51,14 @@ export function demoSession(mode: "ai" | "human"): DesktopSession {
       item("human-1", "human-demo-A", "human", "edit", "众所周知，这款工具在效率提升方面表现卓越。", "说白了，这工具用起来是真的快。"),
       item("human-2", "human-demo-A", "human", "comment", "接下来让我们一起深入探讨一下具体细节。"),
     ];
-    return { review: { ...initial, activeGroups: groups, activeItems: items }, waitId: "human-demo" };
+    return { review: {
+      ...initial, activeGroups: groups, activeItems: items,
+      pendingRejections: [{
+        id: "demo-rejection", itemId: "ai-3", groupId: "A", groupTitle: "去 AI 味，改成口语",
+        originalText: "总而言之，这是一个里程碑式的变革。", proposedText: "说到底，这次改动确实省事。",
+        reason: "这段讲的是说话节奏，改成省事会偏离重点。", rejectedAt: stamp,
+      }],
+    }, waitId: "human-demo" };
   }
 
   const groups: ReasonGroup[] = [

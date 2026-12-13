@@ -9,29 +9,41 @@
 ```sh
 npm ci
 npm run build
-npm start
 ```
 
-点击「打开本地 Markdown」即可离线审阅本地文档。打开后，点击顶栏文件名可以换文档，点击「纯净预览」可以切换正文视图。安装并构建完成后，可用以下命令打开两种内置演示。
+将 `app/packages/mcp-server/bin` 加到 T3 项目终端的 `PATH`，即可执行 AI 给出的打开命令。把下例 UUID 换成 AI 给出的请求 ID。有多个工作区时，可通过 `--workspace` 指定这一请求所在的目录。
+
+```sh
+export PATH="/绝对路径/app/packages/mcp-server/bin:$PATH"
+aidoc open --request b7b19511-ff75-49dd-8fff-c02dd5597dd0
+aidoc open "./文稿.md"
+```
+
+`aidoc open` 会按需启动桌面端，打开文档后立即退出。若在提供 `T3CODE_THREAD_ID` 的 T3 终端运行，桌面会自动绑定原会话，并在顶栏显示「已连 AI」。关掉最后一个窗体即可退出应用，重开同一文档会恢复已保存的审阅和草稿。
+
+也可以在 `app/` 运行 `npm start`，点击「打开本地 Markdown」开始离线修订。顶栏文件名可以换文档，「纯净预览」可以切换正文视图。构建后可用以下命令打开内置演示。
 
 ```sh
 npm start -- --demo=ai     # AI 建议与同因联动
 npm start -- --demo=human  # 人工改字、纯批注与合并理由
 ```
 
-切换演示前请先退出正在运行的应用。macOS 可用 `⌘Q`。
+切换演示前请先退出正在运行的应用。
 
-## v1.3 审阅流程
+## v1.4 审阅流程
+
+1. 有待审的 AI 建议时，先逐条、逐组或批量采纳、拒绝。逐条或逐组拒绝时，可以填写理由，也可以留空直接回车。采纳结果立即写进原稿。
+2. 审完最后一处建议后，桌面端自动开放人工改字、插入、删除和批注。可把多处改动合并为同一理由，也可编辑或移除侧栏里的拒绝反馈。只有拒绝反馈时，同样可以「提交给 AI」。
 
 ### 文件通道
 
-把 [aidoc-collab Skill](skill/aidoc-collab/SKILL.md) 提供给 T3 Code 或其他可读写工作区的 AI 宿主。AI 按 Skill 将建议投递到原稿同目录的 `.aidoc/inbox/<requestId>.json`。桌面端打开原稿后会自动加载建议，并将已消费的请求移到 `inbox/processed/`。投递和读取均通过文件完成，可避开 MCP 审批弹窗。
+把 [aidoc-collab Skill](skill/aidoc-collab/SKILL.md) 提供给 T3 Code 或其他可读写工作区的 AI 宿主。AI 按 Skill 投递建议到原稿同目录的 `.aidoc/inbox/<requestId>.json`，并为首次启动生成 `.aidoc/open/<uuid>.json`。桌面端打开原稿后会读取建议，并将已消费的请求移到 `inbox/processed/`。当前建议待审或拒绝反馈待提交时，新轮次会留在收件箱排队。若采纳导致排队建议的基准失效，界面会提示请 AI 基于最新原稿重投。
 
-点击顶栏「提交给 AI」后，`.aidoc/outbox/<submissionId>.json` 保存当轮修订、批注和理由的不可变快照，`.review.json` 同步保存正式提交记录。桌面端通过本机 `t3 thread send` 把提交 ID 和文件路径发回已启用绑定的会话。点击状态按钮「已连 AI」或「离线」可查看、修改或解除 T3 绑定。也可以手动回会话，让 AI 读取提交文件。
+点击顶栏「提交给 AI」后，`.aidoc/outbox/<submissionId>.json` 保存当轮修订、批注及 `submission.rejectedSuggestions` 的不可变快照，`.review.json` 同步保存正式提交记录并清空已提交的拒绝反馈。桌面端通过本机 `t3 thread send` 把提交 ID、文件路径和各类反馈条数发回已启用绑定的会话。点击状态按钮「已连 AI」或「离线」可查看、修改或解除 T3 绑定。也可以手动回会话，让 AI 读取提交文件。
 
 ### MCP 通道
 
-- `start_review` 打开桌面审阅，可同时投递建议。默认 `waitForUser: false`，打开后立即返回。需要等待提交时可显式设为 `true`，并可指定毫秒单位的 `timeoutMs` 和 `heartbeatMs`。重试同一批建议时沿用 `requestId`，避免重复建版。
+- `start_review` 打开桌面审阅，可同时投递建议。默认 `waitForUser: false`，打开后立即返回。需要等待提交时可显式设为 `true`，并可指定毫秒单位的 `timeoutMs` 和 `heartbeatMs`。重试同一批建议时沿用 `requestId`，避免重复建版。当前轮仍在审阅时，可用文件通道安排下一轮。
 - `get_review_state` 只读查看当前版本、历史、修订和理由。
 - `get_submission` 只读查询正式提交，默认返回最新一份，也可按 `submissionId` 或 `roundId` 查找。
 
@@ -83,8 +95,8 @@ npm start -- --demo=human  # 人工改字、纯批注与合并理由
 ```sh
 npm run build      # 依次构建 shared、mcp-server、desktop
 npm run typecheck  # 检查三个工作区的 TypeScript
-npm test           # 三个工作区的测试，含桌面端桥接检查
-npm run test:e2e   # 真实 Electron 与 MCP 闭环、文件通道、自动绑定与回传、按需启动
+AIDOC_HEADLESS=1 npm test         # 三个工作区的测试，含桌面端桥接检查
+AIDOC_HEADLESS=1 npm run test:e2e # Electron 冷启动、关窗恢复、MCP、文件通道与 T3 回传
 ```
 
 桌面端测试需要图形桌面与本机回环连接，使用独立的临时文档、桥接文件和 Electron 配置目录。伴生文件的 JSON Schema 可从 `@aidoc-collab/shared/review-document.schema.json` 读取。

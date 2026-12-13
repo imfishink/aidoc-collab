@@ -16,7 +16,8 @@
     "activeRoundId": { "$ref": "#/$defs/nonEmptyString" },
     "processedRequestIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/nonEmptyString" } },
     "submissions": { "type": "array", "items": { "$ref": "#/$defs/submissionRecord" } },
-    "latestSubmissionId": { "$ref": "#/$defs/nonEmptyString" }
+    "latestSubmissionId": { "$ref": "#/$defs/nonEmptyString" },
+    "pendingRejections": { "type": "array", "items": { "$ref": "#/$defs/rejectedSuggestionFeedback" } }
   },
   "$defs": {
     "nonEmptyString": { "type": "string", "minLength": 1 },
@@ -109,6 +110,21 @@
         "comments": { "$ref": "#/$defs/submissionItems/properties/comments" }
       }
     },
+    "rejectedSuggestionFeedback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "itemId", "originalText", "proposedText", "reason", "rejectedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "itemId": { "type": "string" },
+        "groupId": { "type": "string" },
+        "groupTitle": { "type": "string" },
+        "originalText": { "type": "string" },
+        "proposedText": { "type": "string" },
+        "reason": { "type": "string" },
+        "rejectedAt": { "type": "string" }
+      }
+    },
     "submissionSummary": {
       "type": "object",
       "additionalProperties": false,
@@ -118,7 +134,8 @@
         "versionId": { "$ref": "#/$defs/versionId" },
         "markdown": { "type": "string" },
         "groups": { "type": "array", "items": { "$ref": "#/$defs/submissionGroup" } },
-        "ungrouped": { "$ref": "#/$defs/submissionItems" }
+        "ungrouped": { "$ref": "#/$defs/submissionItems" },
+        "rejectedSuggestions": { "type": "array", "items": { "$ref": "#/$defs/rejectedSuggestionFeedback" } }
       }
     },
     "submissionRecord": {

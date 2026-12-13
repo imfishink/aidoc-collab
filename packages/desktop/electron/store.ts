@@ -9,8 +9,9 @@ import {
   getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown, isChannelId, pushVersionSnapshot, resolveQuoteAnchor,
   summarizeHumanSubmission, validateInboxRequest,
 } from "@aidoc-collab/shared";
-import type { OutboxHumanSubmission, ReviewDocumentFile, RevisionItem, VersionSnapshot } from "@aidoc-collab/shared";
+import type { OutboxHumanSubmission, RejectedSuggestionFeedback, ReviewDocumentFile, RevisionItem, VersionSnapshot } from "@aidoc-collab/shared";
 import type { DraftRequest, ReviewDecision } from "./api.js";
+import { pendingAiSuggestions } from "./review-state.js";
 
 const require = createRequire(import.meta.url);
 const validate = new Ajv2020({ allErrors: true }).compile<ReviewDocumentFile>(
@@ -203,15 +204,37 @@ export async function pushAi(
     if (stored?.processedRequestIds?.includes(requestId)) return { review: stored, applied: false };
   }
   requireAi(incoming);
-  const review = aiSnapshot(await loadReviewForEdit(path), incoming, summary, requestId);
+  const previous = await loadReviewForEdit(path);
+  if (holdsNextRound(previous)) throw new RequestError("当前轮仍在审阅或有拒绝反馈待提交，请稍后再投递", 409);
+  const review = aiSnapshot(previous, incoming, summary, requestId);
   await saveReview(review);
   return { review, applied: true };
+}
+
+function holdsNextRound(review: ReviewDocumentFile) {
+  return pendingAiSuggestions(review).length > 0 || Boolean(review.pendingRejections?.length);
 }
 
 export async function consumeInboxRequest(path: string, value: unknown) {
   const markdown = await readFile(path, "utf8");
   const review = await readSidecar(path) ?? createInitialReviewFile(path, markdown);
-  const validation = validateInboxRequest(value, review, markdown);
+  const parsed = validateInboxRequest(value);
+  if (!parsed.ok) return parsed;
+  const incoming = parsed.request;
+  const baseline = validateInboxRequest(incoming, review, markdown);
+  if (!baseline.ok && (baseline.code === "document-mismatch" || baseline.code === "duplicate-request")) return baseline;
+  if (holdsNextRound(review)) {
+    return { ok: false as const, code: "review-in-progress" as const };
+  }
+
+  // 拒绝建议会新建历史版本。如果本轮正文没变，仍可使用同轮旧版本的锚点。
+  const baseIndex = review.versions.findIndex(({ id }) => id === incoming.baseVersionId);
+  const sameRoundBase = baseIndex >= 0
+    && review.versions[baseIndex]?.markdown === markdown
+    && review.versions.slice(baseIndex + 1).every((version) => version.author === "human" && version.markdown === markdown);
+  const validation = sameRoundBase
+    ? validateInboxRequest({ ...incoming, baseVersionId: review.currentVersionId }, review, markdown)
+    : baseline;
   if (!validation.ok) return validation;
 
   // 即使旧客户端未提供基准哈希，外部原稿有变化时也先保留当前草稿。
@@ -231,17 +254,31 @@ export async function consumeInboxRequest(path: string, value: unknown) {
   return { ok: true as const, review: updated };
 }
 
-export function humanDraft(review: ReviewDocumentFile, incoming: Pick<DraftRequest, "groups" | "items">) {
+export function humanDraft(review: ReviewDocumentFile, incoming: Pick<DraftRequest, "groups" | "items" | "pendingRejections">) {
+  if (pendingAiSuggestions(review).length) throw new RequestError("请先审完当前 AI 建议", 409);
   if (!Array.isArray(incoming.groups) || !Array.isArray(incoming.items)
     || incoming.groups.some((group) => group?.author !== "human")
     || incoming.items.some((item) => item?.author !== "human")) {
     throw new RequestError("人类修订须使用人类原因与修订项");
   }
-  // 伴生文件可能同时保留 AI 建议，本轮仅替换人类草稿。
-  return updateActive(review, {
+  const draft = updateActive(review, {
     groups: [...review.activeGroups.filter(({ author }) => author === "ai"), ...incoming.groups],
     items: [...review.activeItems.filter(({ author }) => author === "ai"), ...incoming.items],
   });
+  if (incoming.pendingRejections === undefined) return draft;
+  const previous = new Map(review.pendingRejections?.map((feedback) => [feedback.id, feedback]));
+  if (!Array.isArray(incoming.pendingRejections)
+    || new Set(incoming.pendingRejections.map(({ id }) => id)).size !== incoming.pendingRejections.length) {
+    throw new RequestError("拒绝反馈编号重复或格式无效");
+  }
+  return {
+    ...draft,
+    pendingRejections: incoming.pendingRejections.map(({ id, reason }) => {
+      const feedback = previous.get(id);
+      if (!feedback || typeof reason !== "string" || !reason.trim()) throw new RequestError("拒绝反馈已更新或理由为空");
+      return { ...feedback, reason: reason.trim() };
+    }),
+  };
 }
 
 export async function submitHuman(
@@ -249,7 +286,7 @@ export async function submitHuman(
   incoming: Pick<DraftRequest, "groups" | "items">,
   note?: string,
 ) {
-  const draft = humanDraft(previous, incoming);
+  const draft = humanDraft(previous, { groups: incoming.groups, items: incoming.items });
   const base = versionOf(draft);
   const record = createSubmissionRecord({
     submissionId: randomUUID(),
@@ -268,6 +305,7 @@ export async function submitHuman(
     activeRoundId: record.roundId,
     submissions: [...(draft.submissions ?? []), record],
     latestSubmissionId: record.submissionId,
+    ...(draft.pendingRejections?.length ? { pendingRejections: [] } : {}),
   };
   verify(review);
   const outboxPath = getOutboxSubmissionPath(draft.documentPath, record.submissionId);
@@ -308,13 +346,26 @@ function reanchor(markdown: string, updatedMarkdown: string, item: RevisionItem,
 export async function decide(review: ReviewDocumentFile, request: ReviewDecision) {
   requireRevision(review, request.updatedAt);
   const ids = new Set(request.ids);
-  const selected = review.activeItems.filter((item) => item.status === "pending" && ids.has(item.id));
+  const selected = pendingAiSuggestions(review).filter((item) => ids.has(item.id));
   if (!ids.size || ids.size !== selected.length) throw new RequestError("所选修订已更新", 409);
   if (request.status !== "accepted" && request.status !== "rejected") throw new RequestError("未知的修订决定");
 
   const items = review.activeItems.map((item) => ids.has(item.id) ? { ...item, status: request.status } : item);
-  const decided = updateActive(review, { groups: review.activeGroups, items });
   const accepted = request.status === "accepted";
+  if (request.reason !== undefined && typeof request.reason !== "string") throw new RequestError("拒绝理由须为字符串");
+  const reason = request.reason?.trim();
+  const decided = updateActive(review, { groups: review.activeGroups, items });
+  if (!accepted && reason) {
+    const rejectedAt = decided.updatedAt;
+    const additions = selected.map((item): RejectedSuggestionFeedback => {
+      const group = review.activeGroups.find(({ id }) => id === item.groupId);
+      return {
+        id: randomUUID(), itemId: item.id, originalText: item.originalText, proposedText: item.proposedText,
+        ...(group ? { groupId: group.id, groupTitle: group.title } : {}), reason, rejectedAt,
+      };
+    });
+    decided.pendingRejections = [...(review.pendingRejections ?? []), ...additions];
+  }
   const base = versionOf(review).markdown;
   const changes = accepted ? items.filter((item) => ids.has(item.id)) : [];
   const result = applyAcceptedRevisions(base, changes);
@@ -332,6 +383,7 @@ export async function decide(review: ReviewDocumentFile, request: ReviewDecision
     groups: review.activeGroups.filter(({ id }) => activeGroupIds.has(id)),
     items: remaining,
   });
+  updated.updatedAt = decided.updatedAt;
   if (!accepted) {
     await saveReview(updated);
     return updated;

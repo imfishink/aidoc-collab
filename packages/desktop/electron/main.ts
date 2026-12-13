@@ -19,8 +19,10 @@ let current: DesktopSession | null = null;
 let bridge: Awaited<ReturnType<typeof startBridge>> | undefined;
 let operations: Promise<unknown> = Promise.resolve();
 let quitting = false;
-let stopInbox: (() => void) | undefined;
+let inbox: ReturnType<typeof watchInbox> | undefined;
 let inboxConflicts = 0;
+let inboxQueued = 0;
+const deliveries = new Set<Promise<unknown>>();
 const sessions = new Map<string, { title?: string; waitId?: string }>();
 
 const headless = process.env.AIDOC_HEADLESS === "1";
@@ -28,6 +30,7 @@ const demo = process.argv.find((arg) => arg.startsWith("--demo="))?.split("=")[1
   ?? (process.argv.includes("--demo") ? "ai" : undefined);
 
 function queue<T>(task: () => Promise<T>): Promise<T> {
+  if (quitting) return Promise.reject(new RequestError("应用正在退出", 503));
   const next = operations.then(task);
   operations = next.catch(() => undefined);
   return next;
@@ -60,6 +63,7 @@ function createWindow() {
 }
 
 function foreground() {
+  if (quitting) return;
   const browser = createWindow();
   if (headless) return;
   if (browser.isMinimized()) browser.restore();
@@ -69,22 +73,26 @@ function foreground() {
 }
 
 function session(review: ReviewDocumentFile): DesktopSession {
+  const sameDocument = current?.review.documentPath === review.documentPath;
   return {
     review, ...sessions.get(review.documentPath),
-    ...(current?.review.documentPath === review.documentPath && inboxConflicts ? { inboxConflicts } : {}),
+    ...(sameDocument && inboxConflicts ? { inboxConflicts } : {}),
+    ...(sameDocument && inboxQueued ? { inboxQueued } : {}),
   };
 }
 
 function publish(review: ReviewDocumentFile, opened = false, local = false) {
   if (opened && current?.review.documentPath !== review.documentPath) {
-    stopInbox?.();
+    inbox?.stop();
     inboxConflicts = 0;
-    stopInbox = watchInbox(review.documentPath, {
+    inboxQueued = 0;
+    inbox = watchInbox(review.documentPath, {
       queue,
-      onScan(filePath, conflicts, updated) {
+      onScan(filePath, { conflicts, queued, review: updated }) {
         if (current?.review.documentPath !== filePath) return;
-        const changed = conflicts !== inboxConflicts;
+        const changed = conflicts !== inboxConflicts || queued !== inboxQueued;
         inboxConflicts = conflicts;
+        inboxQueued = queued;
         if (updated) publish(updated);
         else if (changed) {
           current = session(current.review);
@@ -160,6 +168,7 @@ async function submitHuman(request: BridgeSubmitHumanRequest, updatedAt?: string
   const event: BridgeWsEvent = { type: "human_submitted", ...data };
   bridge?.broadcast(event);
   publish(review);
+  if (current?.review.documentPath === filePath) inbox?.schedule();
   return { response: { ok: true as const, ...data }, record, outboxPath };
 }
 
@@ -199,6 +208,9 @@ function registerIpc() {
       requireRevision(review, request.updatedAt);
       const draft = humanDraft(review, request);
       await saveReview(draft);
+      if (current?.review.documentPath === draft.documentPath && review.pendingRejections?.length && !draft.pendingRejections?.length) {
+        inbox?.schedule();
+      }
       return publish(draft, false, true);
     });
   });
@@ -206,15 +218,20 @@ function registerIpc() {
     assertRenderer(event);
     return queue(async () => {
       const review = await loadReviewForEdit(await documentPath(request.filePath));
-      return publish(await decide(review, request), false, true);
+      const next = publish(await decide(review, request), false, true);
+      if (current?.review.documentPath === review.documentPath) inbox?.schedule();
+      return next;
     });
   });
   ipcMain.handle("document:submit", async (event, request: BridgeSubmitHumanRequest & { updatedAt: string }) => {
     assertRenderer(event);
     requireCurrentDocument(request.filePath);
     if (typeof request.updatedAt !== "string") throw new RequestError("提交缺少审阅版本");
-    const { record, outboxPath } = await queue(() => submitHuman(request, request.updatedAt));
-    return { outboxPath, delivery: await notifyT3(record, outboxPath) };
+    const delivery = queue(() => submitHuman(request, request.updatedAt)).then(async ({ record, outboxPath }) =>
+      ({ outboxPath, delivery: await notifyT3(record, outboxPath) }));
+    deliveries.add(delivery);
+    try { return await delivery; }
+    finally { deliveries.delete(delivery); }
   });
   ipcMain.handle("t3:binding", async (event, path: string) => {
     assertRenderer(event);
@@ -240,32 +257,35 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   process.on("SIGTERM", () => app.quit());
   app.on("second-instance", () => foreground());
-  app.on("activate", () => createWindow());
-  app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
-  app.on("before-quit", (event) => {
+  app.on("activate", () => { if (!quitting) createWindow(); });
+  app.on("window-all-closed", () => app.quit());
+  app.on("will-quit", (event) => {
     if (!bridge || quitting) return;
     event.preventDefault();
     quitting = true;
-    stopInbox?.();
-    void operations.then(() => bridge?.close()).catch(console.error).finally(() => app.quit());
+    inbox?.stop();
+    void Promise.allSettled([operations, ...deliveries])
+      .then(() => bridge?.close()).catch(console.error).finally(() => app.quit());
   });
   void app.whenReady().then(async () => {
     if (headless && process.platform === "darwin") app.dock?.hide();
     registerIpc();
     bridge = await startBridge({
       open: (request) => queue(() => openSession(request)),
-      closeWait: (waitId) => queue(async () => {
+      closeWait: async (waitId) => {
         if (quitting) return;
-        for (const [filePath, opened] of sessions) {
-          if (opened.waitId !== waitId) continue;
-          delete opened.waitId;
-          if (current?.review.documentPath === filePath) {
-            current = session(current.review);
-            window?.webContents.send("document:changed", { session: current, opened: false });
+        await queue(async () => {
+          for (const [filePath, opened] of sessions) {
+            if (opened.waitId !== waitId) continue;
+            delete opened.waitId;
+            if (current?.review.documentPath === filePath) {
+              current = session(current.review);
+              window?.webContents.send("document:changed", { session: current, opened: false });
+            }
+            break;
           }
-          break;
-        }
-      }),
+        });
+      },
       push: (request: BridgePushAiRequest) => queue(async () => {
         const { filePath, groups, items, summary, requestId } = request;
         const path = await documentPath(filePath);

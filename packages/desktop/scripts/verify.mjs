@@ -202,6 +202,7 @@ async function verifyBridge() {
       }],
     });
     await page.getByRole("button", { name: "拒绝", exact: true }).click();
+    await page.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
     await page.getByText("已拒绝修订", { exact: true }).waitFor();
     assert.equal(await readFile(filePath, "utf8"), finalMarkdown);
     await page.getByLabel("版本历史").selectOption("v5");
@@ -229,6 +230,8 @@ async function verifyBridge() {
     await page.setViewportSize({ width: 1440, height: 900 });
     assert.ok((await stat(join(inbox, "processed", "electron-inbox.json"))).isFile());
     await writeInbox({ ...request, requestId: "electron-conflict" });
+    await page.getByText(/新一轮建议正在排队/u).waitFor();
+    await page.getByRole("button", { name: "全部拒绝" }).click();
     await page.getByText(/AI 建议与当前文档版本不一致/u).waitFor();
     assert.deepEqual((await get(route)).review.processedRequestIds, ["electron-inbox"]);
     assert.ok((await stat(join(inbox, "electron-conflict.json"))).isFile());
@@ -284,6 +287,8 @@ async function screenshots() {
     const b = ai.page.locator(".article .revision-badge").filter({ hasText: /^B$/u });
     await b.click();
     await a.first().click();
+    await ai.page.getByRole("button", { name: "整组拒绝" }).click();
+    await ai.page.getByRole("textbox", { name: "拒绝理由" }).waitFor();
     await ai.page.mouse.move(18, 110);
     assert.equal(await ai.page.locator(".article .revision-widget.hot[data-target=A]").count(), 2);
     assert.equal(await ai.page.locator(".article .revision.hot[data-target=B]").count(), 0);
@@ -296,6 +301,8 @@ async function screenshots() {
   const human = await launch("human");
   try {
     await human.page.getByRole("textbox", { name: "共用理由" }).waitFor();
+    await human.page.getByRole("heading", { name: "拒绝反馈 (1)" }).waitFor();
+    assert.equal(await human.page.getByRole("button", { name: "提交给 AI (3)" }).isEnabled(), true);
     assert.equal(await human.page.locator(".article .revision.commented").count(), 1);
     assert.equal(await human.page.locator(".article .revision.added").count(), 1);
     await verifyToolbarLabels(human.page);

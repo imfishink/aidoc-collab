@@ -8,7 +8,8 @@ import {
   createQuoteAnchor, getAidocInboxDir, getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown,
 } from "@aidoc-collab/shared";
 import { watchInbox } from "../electron/inbox-watcher.ts";
-import { humanDraft, loadReviewForEdit, readReviewReadOnly, saveReview, submitHuman } from "../electron/store.ts";
+import { pendingAiSuggestions, submissionCount } from "../electron/review-state.ts";
+import { consumeInboxRequest, decide, humanDraft, loadReviewForEdit, pushAi, readReviewReadOnly, saveReview, submitHuman } from "../electron/store.ts";
 
 const markdown = "这是原稿。\n";
 
@@ -110,13 +111,13 @@ test("监听原子写入、隔离同目录文档，重复请求归档且只产�
   const scans = [];
   const errors = [];
   let queue = Promise.resolve();
-  const stop = watchInbox(file, {
+  const watcher = watchInbox(file, {
     pollMs: 30,
     queue: (task) => (queue = queue.then(task)),
-    onScan: (_path, conflicts, updated) => scans.push({ conflicts, updated }),
+    onScan: (_path, { conflicts, review: updated }) => scans.push({ conflicts, updated }),
     onError: (error) => errors.push(error),
   });
-  t.after(stop);
+  t.after(watcher.stop);
   const inbox = getAidocInboxDir(file);
   await mkdir(inbox, { recursive: true });
   const request = requestFor(review, "ai-1");
@@ -156,15 +157,97 @@ test("首次主动扫描发现旧基准和外部原稿冲突，保留草稿及�
   ]);
   await writeFile(file, "外部已经修改原稿\n");
   const scans = [];
-  const stop = watchInbox(file, {
+  const watcher = watchInbox(file, {
     pollMs: 60_000,
     queue: (task) => task(),
-    onScan: (_path, conflicts, updated) => scans.push({ conflicts, updated }),
+    onScan: (_path, { conflicts, review: updated }) => scans.push({ conflicts, updated }),
     onError: (error) => assert.fail(error),
   });
-  t.after(stop);
+  t.after(watcher.stop);
   await eventually(() => scans.some(({ conflicts }) => conflicts === 2));
   assert.ok(scans.every(({ updated }) => updated === undefined));
   assert.equal(await readFile(getReviewSidecarPath(file), "utf8"), sidecar);
   assert.ok((await Promise.all(files.map((path) => stat(path)))).every((file) => file.isFile()));
+});
+
+test("模型 C 从持久化建议决定阶段，锁定人工修订直到最后一条建议拍板", async (t) => {
+  const filePath = await document(t);
+  const incoming = { groups: [], items: [item("ai", "ai-1"), item("ai", "ai-2")] };
+  let { review } = await pushAi(filePath, incoming);
+  const human = { groups: [], items: [item("human", "human-1")] };
+  assert.equal(pendingAiSuggestions(review).length, 2);
+  assert.equal(submissionCount(true, human.items, 1), 0);
+  assert.throws(() => humanDraft(review, human), { status: 409 });
+  await assert.rejects(submitHuman(review, human), { status: 409 });
+  await assert.rejects(pushAi(filePath, incoming), { status: 409 });
+
+  review = await decide(review, { filePath, updatedAt: review.updatedAt, ids: ["ai-1"], status: "accepted" });
+  assert.deepEqual(pendingAiSuggestions(await loadReviewForEdit(filePath)).map(({ id }) => id), ["ai-2"]);
+  review = await decide(review, { filePath, updatedAt: review.updatedAt, ids: ["ai-2"], status: "rejected", reason: "   " });
+  assert.equal(pendingAiSuggestions(review).length, 0);
+  assert.equal(review.pendingRejections, undefined);
+  assert.equal(humanDraft(review, human).activeItems[0].id, "human-1");
+});
+
+test("拒绝理由可单独提交，编辑与移除后只冻结保留的反馈", async (t) => {
+  const filePath = await document(t);
+  const group = { id: "same", author: "ai", label: "A", title: "同一原因", reason: "", color: "orange", createdAt: new Date().toISOString() };
+  const { review } = await pushAi(filePath, {
+    groups: [group], items: [item("ai", "ai-1"), item("ai", "ai-2")].map((entry) => ({ ...entry, groupId: group.id })),
+  });
+  await decide(review, { filePath, updatedAt: review.updatedAt, ids: ["ai-1", "ai-2"], status: "rejected", reason: "  保留原稿  " });
+  const reopened = await loadReviewForEdit(filePath);
+  assert.deepEqual(reopened.pendingRejections.map(({ itemId, groupTitle, reason }) => ({ itemId, groupTitle, reason })), [
+    { itemId: "ai-1", groupTitle: group.title, reason: "保留原稿" },
+    { itemId: "ai-2", groupTitle: group.title, reason: "保留原稿" },
+  ]);
+  assert.equal(pendingAiSuggestions(reopened).length, 0);
+  const [first] = reopened.pendingRejections;
+  const edited = humanDraft(reopened, { groups: [], items: [], pendingRejections: [{ id: first.id, reason: "保留原文节奏" }] });
+  await saveReview(edited);
+  assert.equal(submissionCount(false, [], edited.pendingRejections.length), 1);
+  const { record, outboxPath } = await submitHuman(await loadReviewForEdit(filePath), { groups: [], items: [] });
+  assert.deepEqual(record.submission.rejectedSuggestions, [{ ...first, reason: "保留原文节奏" }]);
+  assert.deepEqual(record.submission.ungrouped, { changes: [], comments: [] });
+  assert.deepEqual(JSON.parse(await readFile(outboxPath, "utf8")), { schemaVersion: 1, ...record });
+  assert.deepEqual((await loadReviewForEdit(filePath)).pendingRejections, []);
+});
+
+test("新一轮先排队，待拒绝反馈提交后用未变的正文安全消费", async (t) => {
+  const filePath = await document(t);
+  const { review } = await pushAi(filePath, { groups: [], items: [item("ai", "current")] });
+  const request = requestFor(review, "next-round");
+  const inbox = getAidocInboxDir(filePath);
+  await mkdir(inbox, { recursive: true });
+  const incoming = await writeRequest(inbox, request);
+  let latest;
+  let operations = Promise.resolve();
+  const watcher = watchInbox(filePath, {
+    pollMs: 60_000,
+    queue: (task) => (operations = operations.then(task)),
+    onScan: (_path, scan) => { latest = scan; },
+    onError: (error) => assert.fail(error),
+  });
+  t.after(watcher.stop);
+  await eventually(() => latest?.queued === 1);
+  assert.deepEqual(await loadReviewForEdit(filePath), review);
+  const rejected = await decide(review, { filePath, updatedAt: review.updatedAt, ids: ["current"], status: "rejected", reason: "保留文意" });
+  assert.deepEqual(await consumeInboxRequest(filePath, request), { ok: false, code: "review-in-progress" });
+  assert.ok((await stat(incoming)).isFile());
+  await submitHuman(rejected, { groups: [], items: [] });
+  watcher.schedule();
+  await eventually(() => latest?.review?.processedRequestIds?.includes(request.requestId));
+  assert.equal(latest.queued, 0);
+  assert.deepEqual(pendingAiSuggestions(latest.review).map(({ id }) => id), ["next-round"]);
+  await assert.rejects(stat(incoming), { code: "ENOENT" });
+});
+
+test("已排队请求的基准正文若因采纳而变化，则保留请求并报告冲突", async (t) => {
+  const filePath = await document(t);
+  const { review } = await pushAi(filePath, { groups: [], items: [{ ...item("ai", "current"), kind: "edit", proposedText: "这里" }] });
+  const request = requestFor(review, "old-base");
+  assert.equal((await consumeInboxRequest(filePath, request)).code, "review-in-progress");
+  const accepted = await decide(review, { filePath, updatedAt: review.updatedAt, ids: ["current"], status: "accepted" });
+  assert.equal((await consumeInboxRequest(filePath, request)).code, "version-conflict");
+  assert.deepEqual(await loadReviewForEdit(filePath), accepted);
 });

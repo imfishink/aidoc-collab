@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   BRIDGE_ROUTES, createQuoteAnchor, getAidocChannelDir, getAidocOutboxDir, getInboxRequestPath, getOutboxSubmissionPath,
-  getReviewSidecarPath, hashMarkdown,
+  getReviewSidecarPath, hashMarkdown, writeOpenRequest,
 } from "@aidoc-collab/shared";
 import { _electron } from "playwright-core";
 import { selectText } from "../packages/desktop/scripts/select-text.mjs";
@@ -18,6 +22,8 @@ import { createMockT3 } from "../packages/desktop/test/mock-t3.mjs";
 
 const desktopDir = fileURLToPath(new URL("../packages/desktop/", import.meta.url));
 const cliPath = fileURLToPath(new URL("../packages/mcp-server/dist/cli.js", import.meta.url));
+const aidocPath = fileURLToPath(new URL("../packages/mcp-server/bin/aidoc", import.meta.url));
+const exec = promisify(execFile);
 const lead = "第一句可以写得更直接。";
 const aside = "第二句留给读者判断。";
 const closing = "第三句补上一个例子。";
@@ -46,14 +52,15 @@ async function withDesktop({ env, discovery }, run) {
   const electron = await _electron.launch({
     cwd: desktopDir, args: [desktopDir], env: { ...process.env, ...env }, timeout: 15_000,
   });
+  const child = electron.process();
   try {
     const page = await electron.firstWindow({ timeout: 8_000 });
     page.setDefaultTimeout(7_000);
     await page.getByText("AI协作文档", { exact: true }).waitFor();
-    assert.equal((await readJson(discovery)).pid, electron.process().pid);
-    await run(page);
+    assert.equal((await readJson(discovery)).pid, child.pid);
+    await run(page, electron);
   } finally {
-    await electron.close();
+    if (child.exitCode === null && child.signalCode === null) await electron.close();
     await assert.rejects(stat(discovery), { code: "ENOENT" });
   }
 }
@@ -145,7 +152,9 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.deepEqual(initial.versions[1].items, first.items);
       assert.equal(await readFile(filePath, "utf8"), markdown);
 
-      await page.getByRole("button", { name: "人工修订", exact: true }).click();
+      assert.equal(await page.locator(".article").getAttribute("contenteditable"), "false");
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
       const originalLead = lead.slice(0, -1);
       const edited = "先把结论说清楚";
       await selectText(page, originalLead);
@@ -168,7 +177,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(answer.source, "bridge");
       assert.equal(answer.filePath, filePath);
       assert.deepEqual(answer.submission.ungrouped, { changes: [], comments: [] });
-      assert.equal(answer.submission.versionId, "v2");
+      assert.equal(answer.submission.versionId, "v3");
       assert.equal(answer.submission.markdown, markdown);
       assert.equal(answer.submission.groups.length, 1);
       const [{ group, changes, comments }] = answer.submission.groups;
@@ -196,7 +205,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       });
       assert.equal(second.status, "opened");
       assert.equal(second.source, "bridge");
-      assert.equal(second.versionId, "v3");
+      assert.equal(second.versionId, "v4");
       await page.getByText(feedback.message, { exact: true }).waitFor();
       await page.getByRole("button", { name: "全部采纳" }).click();
       await page.getByText("已采纳修订", { exact: true }).waitFor();
@@ -208,16 +217,16 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(await page.locator(".article .revision, .article .revision-badge").count(), 0);
 
       const persisted = await readJson(sidecar);
-      assert.equal(persisted.currentVersionId, "v4");
+      assert.equal(persisted.currentVersionId, "v5");
       assert.deepEqual(persisted.activeItems, []);
       assert.deepEqual(persisted.activeGroups, []);
       assert.deepEqual(persisted.versions.map(({ id, markdown }) => [id, markdown]), [
-        ["v1", markdown], ["v2", markdown], ["v3", markdown], ["v4", finalMarkdown],
+        ["v1", markdown], ["v2", markdown], ["v3", markdown], ["v4", markdown], ["v5", finalMarkdown],
       ]);
-      assert.deepEqual(persisted.versions[1].groups, [...first.groups, group]);
-      assert.deepEqual(persisted.versions[1].items, [...first.items, ...changes, ...comments]);
-      assert.deepEqual(persisted.versions[2].groups[0].humanFeedback, feedback);
-      assert.deepEqual(persisted.versions[2].items.map(({ id, status }) => [id, status]), [
+      assert.deepEqual(persisted.versions[2].groups, [group]);
+      assert.deepEqual(persisted.versions[2].items, [...changes, ...comments]);
+      assert.deepEqual(persisted.versions[3].groups[0].humanFeedback, feedback);
+      assert.deepEqual(persisted.versions[3].items.map(({ id, status }) => [id, status]), [
         ["c1", "accepted"], ["c2", "accepted"],
       ]);
       const state = await call(client, "get_review_state", { filePath });
@@ -289,17 +298,21 @@ test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 5
       await mkdir(dirname(pending), { recursive: true });
       await writeFile(pending + ".tmp", JSON.stringify(request));
       await rename(pending + ".tmp", pending);
+      await page.getByText(/新一轮建议正在排队/u).waitFor();
+      assert.deepEqual((await readJson(sidecar)).activeItems, online.items);
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
       await page.locator(".article .revision.added").filter({ hasText: "先写清楚结论。" }).waitFor();
       assert.deepEqual(await readJson(archived), request);
       await assert.rejects(stat(pending), { code: "ENOENT" });
       const afterInbox = await fileSnapshot(sidecar);
       const replayed = await start({ ...online, requestId: request.requestId, groups: request.groups, items: request.items });
-      assert.equal(replayed.versionId, "v3");
+      assert.equal(replayed.versionId, "v4");
       assert.deepEqual(replayed.review.processedRequestIds, [online.requestId, request.requestId]);
       assert.deepEqual(replayed.review.activeItems, request.items);
       assert.deepEqual(await fileSnapshot(sidecar), afterInbox);
 
-      await page.getByRole("button", { name: "人工修订", exact: true }).click();
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
       await selectText(page, aside);
       await page.getByRole("button", { name: "仅批注" }).click();
       await page.locator(".article .revision.commented").waitFor();
@@ -311,7 +324,7 @@ test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 5
       const [record] = saved.submissions;
       assert.equal(saved.submissions.length, 1);
       assert.equal(saved.latestSubmissionId, record.submissionId);
-      assert.equal(record.baseVersionId, "v3");
+      assert.equal(record.baseVersionId, "v5");
       assert.equal(record.baseMarkdownHash, hashMarkdown(markdown));
       assert.equal(record.note, undefined);
       assert.equal(record.submission.ungrouped.comments[0].note, note);
@@ -323,7 +336,7 @@ test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 5
 
       // 下一轮建立新的活动版本，已提交的用户意见应保持原样。
       const next = await start({ ...online, requestId: "v11-followup" });
-      assert.equal(next.versionId, "v4");
+      assert.equal(next.versionId, "v6");
       assert.deepEqual(next.review.submissions, [record]);
       const persisted = await fileSnapshot(sidecar);
       for (const query of [{}, { submissionId: record.submissionId }, { roundId: record.roundId }]) {
@@ -347,7 +360,7 @@ test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 5
   await withClient(setup, async (client) => {
     const state = await call(client, "get_review_state", { filePath });
     assert.equal(state.source, "sidecar");
-    assert.equal(state.review.currentVersionId, "v4");
+    assert.equal(state.review.currentVersionId, "v6");
     const submission = await call(client, "get_submission", { filePath, submissionId: frozenRecord.submissionId });
     assert.equal(submission.source, "outbox");
     assert.deepEqual(submission.submission, frozenRecord.submission);
@@ -439,7 +452,10 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
       assert.equal(binding.threadTitle, threadTitle);
       assert.equal((await stat(bindingsPath)).mode & 0o777, 0o600);
       const savedBinding = await fileSnapshot(bindingsPath);
-      await writeInboxPair(opened.review, "v12-after-binding", "直接说结论。");
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
+      const { review: ready } = await call(client, "get_review_state", { filePath });
+      await writeInboxPair(ready, "v12-after-binding", "直接说结论。");
       assert.deepEqual(await fileSnapshot(bindingsPath), savedBinding);
 
       await boundButton.click();
@@ -455,7 +471,8 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
       await boundButton.waitFor();
       assert.equal((await readJson(bindingsPath))[0].threadTitle, threadTitle);
       const note = "请在原会话继续确认结论。";
-      await page.getByRole("button", { name: "人工修订", exact: true }).click();
+      await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
       await selectText(page, aside);
       await page.getByRole("button", { name: "仅批注" }).click();
       await page.getByRole("textbox", { name: "填写纯批注理由" }).fill(note);
@@ -493,4 +510,143 @@ test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout
   } finally {
     await stopDetachedDesktop(discovery);
   }
+});
+
+test("aidoc open --request 冷启动 Electron，命令退出后自动打开文档并保留当前 T3 绑定", { timeout: 30_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { directory, filePath, discovery, env } = setup;
+  const aidoc = join(directory, "aidoc");
+  const threadId = "mcp:launch:" + "4".repeat(64);
+  const requestId = randomUUID();
+  const inboxRequestId = randomUUID();
+  const pending = getInboxRequestPath(filePath, inboxRequestId);
+  await symlink(aidocPath, aidoc);
+  await mkdir(dirname(pending), { recursive: true });
+  await writeFile(pending, JSON.stringify({
+    schemaVersion: 1, requestId: inboxRequestId, documentPath: filePath, baseVersionId: "v1",
+    baseMarkdownHash: hashMarkdown(markdown), createdAt,
+    groups: [reasonGroup("A", "orange", "开场", "压缩一句。")], items: [edit("cold-open", "A", lead, "先说结论。")],
+  }));
+  await writeOpenRequest(directory, { schemaVersion: 1, requestId, documentPath: filePath, inboxRequestId, createdAt });
+  await assert.rejects(stat(discovery), { code: "ENOENT" });
+  try {
+    const launchEnv = { ...process.env, ...env, T3CODE_THREAD_ID: threadId };
+    delete launchEnv.AIDOC_DESKTOP_LAUNCH_CMD;
+    const result = await exec(aidoc, ["open", "--request", requestId], { cwd: directory, env: launchEnv, timeout: 20_000 });
+    assert.equal(result.stdout, "已打开 验收 文档 #1.md（已绑定当前 T3 会话）\n");
+    assert.equal(result.stderr, "");
+    const { pid } = await readJson(discovery);
+    process.kill(pid, 0);
+    const [binding] = await readJson(env.AIDOC_BINDINGS_PATH);
+    assert.equal(binding.threadId, threadId);
+    assert.equal(binding.documentPath, filePath);
+    const archived = join(dirname(pending), "processed", inboxRequestId + ".json");
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await stat(archived).then(() => true, () => false)) break;
+      await delay(25);
+    }
+    assert.equal((await readJson(archived)).requestId, inboxRequestId);
+    const review = await readJson(getReviewSidecarPath(filePath));
+    assert.deepEqual(review.processedRequestIds, [inboxRequestId]);
+    assert.equal(review.activeItems[0].id, "cold-open");
+  } finally {
+    await stopDetachedDesktop(discovery);
+  }
+});
+
+async function closeLastWindow(electron, page) {
+  const child = electron.process();
+  const exit = once(child, "exit", { signal: AbortSignal.timeout(7000) });
+  const browser = await electron.browserWindow(page);
+  await browser.evaluate((window) => { setTimeout(() => window.close(), 0); });
+  assert.deepEqual(await exit, [0, null]);
+}
+
+test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人工草稿也可重开", { timeout: 50_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { filePath, discovery, mockT3 } = setup;
+  const sidecar = getReviewSidecarPath(filePath);
+  const threadId = "mcp:launch:" + "3".repeat(64);
+  const proposedClosing = "把最后一句写成命令。";
+  const group = reasonGroup("A", "orange", "调整文稿", "更直接一些。");
+  const originalReason = "结尾需要留出判断空间。";
+  const updatedReason = "保留开放式结尾，读者可自行判断。";
+  const draftNote = "下次补一个读者熟悉的例子。";
+  const newLead = "开门见山。";
+
+  await withDesktop(setup, async (page, electron) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", {
+        filePath, t3ThreadId: threadId, groups: [group], items: [
+          edit("review-1", "A", lead, newLead), edit("review-2", "A", closing, proposedClosing),
+          edit("review-3", "A", aside, "换一个问法。"),
+        ],
+      });
+      await page.getByText("待审 AI 建议 · 3 处", { exact: true }).waitFor();
+      assert.equal(await page.locator(".article").getAttribute("contenteditable"), "false");
+      await page.getByRole("button", { name: /调整文稿/u }).click();
+      const first = page.locator(".ai-row").filter({ hasText: newLead });
+      await first.getByRole("button", { name: "采纳", exact: true }).click();
+      await page.getByText("待审 AI 建议 · 2 处", { exact: true }).waitFor();
+      await page.getByRole("button", { name: /调整文稿/u }).click();
+      const second = page.locator(".ai-row").filter({ hasText: proposedClosing });
+      await second.getByRole("button", { name: "拒绝", exact: true }).click();
+      await second.getByRole("textbox", { name: "拒绝理由" }).fill(originalReason);
+      await second.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
+      await page.getByText("待审 AI 建议 · 1 处", { exact: true }).waitFor();
+      await closeLastWindow(electron, page);
+      await assert.rejects(stat(discovery), { code: "ENOENT" });
+      const review = await readJson(sidecar);
+      assert.equal(review.pendingRejections[0].reason, originalReason);
+      assert.deepEqual(review.activeItems.map(({ id }) => id), ["review-3"]);
+      assert.equal(await readFile(filePath, "utf8"), markdown.replace(lead, newLead));
+    });
+  });
+
+  await withDesktop(setup, async (page, electron) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", { filePath });
+      await page.getByText("待审 AI 建议 · 1 处", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "已连 AI", exact: true }).waitFor();
+      await page.getByRole("button", { name: "拒绝", exact: true }).click();
+      await page.getByRole("button", { name: "取消", exact: true }).click();
+      await page.getByRole("button", { name: "拒绝", exact: true }).click();
+      await page.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
+      await page.getByRole("heading", { name: "拒绝反馈 (1)" }).waitFor();
+      assert.equal(await page.locator(".article").getAttribute("contenteditable"), "true");
+      await page.getByRole("button", { name: "编辑理由", exact: true }).click();
+      await page.getByRole("textbox", { name: "编辑拒绝理由" }).fill(updatedReason);
+      await page.getByRole("button", { name: "保存理由", exact: true }).click();
+      await page.getByRole("button", { name: "提交给 AI (1)", exact: true }).click();
+      await page.getByText("已提交，AI 正在排队处理", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "提交给 AI (0)", exact: true }).isDisabled(), true);
+      const review = await readJson(sidecar);
+      const [record] = review.submissions;
+      const outbox = getOutboxSubmissionPath(filePath, record.submissionId);
+      assert.deepEqual(await readJson(outbox), { schemaVersion: 1, ...record });
+      assert.deepEqual(record.submission.ungrouped, { changes: [], comments: [] });
+      assert.equal(record.submission.groups.length, 0);
+      assert.equal(record.submission.rejectedSuggestions.length, 1);
+      assert.equal(record.submission.rejectedSuggestions[0].reason, updatedReason);
+      assert.deepEqual(review.pendingRejections, []);
+      const delivery = await readJson(mockT3.log);
+      assert.deepEqual(delivery.args, ["thread", "send", "--json", threadId, "-"]);
+      assert.match(delivery.message, /本次有 0 条改动、0 条批注、1 条拒绝反馈/u);
+
+      await selectText(page, aside);
+      await page.getByRole("button", { name: "仅批注" }).click();
+      await page.getByRole("textbox", { name: "填写纯批注理由" }).fill(draftNote);
+      await closeLastWindow(electron, page);
+    });
+  });
+
+  await withDesktop(setup, async (page) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", { filePath });
+      await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
+      assert.equal(await page.getByRole("textbox", { name: "填写纯批注理由" }).inputValue(), draftNote);
+      await page.getByRole("button", { name: "提交给 AI (1)", exact: true }).waitFor();
+      assert.match(await page.locator(".article").innerText(), new RegExp(newLead, "u"));
+    });
+  });
 });

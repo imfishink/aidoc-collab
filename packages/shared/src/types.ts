@@ -59,6 +59,17 @@ export interface VersionSnapshot {
   items: RevisionItem[];
 }
 
+export interface RejectedSuggestionFeedback {
+  id: string;
+  itemId: string;
+  groupId?: string;
+  groupTitle?: string;
+  originalText: string;
+  proposedText: string;
+  reason: string;
+  rejectedAt: string;
+}
+
 export interface ReviewDocumentFile {
   schemaVersion: 1;
   documentPath: string;
@@ -72,6 +83,7 @@ export interface ReviewDocumentFile {
   processedRequestIds?: string[];
   submissions?: ReviewSubmissionRecord[];
   latestSubmissionId?: string;
+  pendingRejections?: RejectedSuggestionFeedback[];
 }
 
 export interface HumanSubmissionItems {
@@ -89,6 +101,7 @@ export interface HumanSubmissionSummary {
   markdown: string;
   groups: HumanSubmissionGroup[];
   ungrouped: HumanSubmissionItems;
+  rejectedSuggestions?: RejectedSuggestionFeedback[];
 }
 
 export interface ReviewSubmissionRecord {

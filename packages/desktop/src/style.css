@@ -107,6 +107,17 @@ button { -webkit-app-region: no-drag; }
 .view-control { flex: none; }
 .view-control[aria-pressed="true"] { color: #ffc38b; background: #3c2b22; border-color: #8c562d; }
 .toolbar-spacer { flex: 1; }
+.review-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 13px;
+}
+.review-stage i { width: 6px; height: 6px; border-radius: 50%; background: #858a95; }
+.review-stage.pending { color: #f3bf91; }
+.review-stage.pending i { background: #ffae69; }
 .t3-binding { position: relative; flex: none; }
 .t3-trigger { gap: 6px; min-height: 32px; padding-inline: 9px; font-size: 12px; }
 .t3-trigger:disabled { opacity: 1; }
@@ -335,6 +346,31 @@ button { -webkit-app-region: no-drag; }
 .human-feedback svg { align-self: flex-start; flex: none; margin-top: 3px; }
 .group-actions { display: flex; align-items: center; gap: 11px; margin-top: 13px; }
 .group-actions button { min-width: 104px; }
+.reject-all { margin-left: auto; min-height: 29px; padding: 4px 9px; font-size: 12px; }
+.rejection-form {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.rejection-form input {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid #51535b;
+  border-radius: 6px;
+  background: #202126;
+  color: var(--text);
+  font-size: 13px;
+}
+.rejection-form input::placeholder { color: #a0a4ae; }
+.rejection-actions { display: flex; justify-content: flex-end; gap: 7px; }
+.rejection-actions button { min-height: 28px; padding: 4px 9px; font-size: 12px; }
+.rejected-section { margin-bottom: 16px; }
+.rejected-section h3 { margin: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.rejected-card { --reason-color: #a38e7d; }
+.rejected-card strong { font-size: 13px; }
+.rejected-card .reason-copy { margin-inline: 0; }
 .secondary { background: transparent; border-color: #565a64; }
 .reason-details { border-top: 1px solid #42454e; margin-top: 13px; padding-top: 5px; }
 .ai-row { display: flex; align-items: flex-start; gap: 8px; padding-top: 8px; }

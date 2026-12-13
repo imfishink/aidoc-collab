@@ -1,5 +1,5 @@
 import type {
-  BridgeSubmitHumanRequest, ReviewDocumentFile, RevisionItem, ReasonGroup, TrustedThreadBinding,
+  BridgeSubmitHumanRequest, RejectedSuggestionFeedback, ReviewDocumentFile, RevisionItem, ReasonGroup, TrustedThreadBinding,
 } from "@aidoc-collab/shared";
 
 export interface DesktopSession {
@@ -7,6 +7,7 @@ export interface DesktopSession {
   title?: string;
   waitId?: string;
   inboxConflicts?: number;
+  inboxQueued?: number;
 }
 
 export interface DesktopEvent {
@@ -21,6 +22,7 @@ export interface DraftRequest {
   updatedAt: string;
   groups: ReasonGroup[];
   items: RevisionItem[];
+  pendingRejections?: Pick<RejectedSuggestionFeedback, "id" | "reason">[];
 }
 
 export interface ReviewDecision {
@@ -28,6 +30,7 @@ export interface ReviewDecision {
   updatedAt: string;
   ids: string[];
   status: "accepted" | "rejected";
+  reason?: string;
 }
 
 export interface BindingInput {

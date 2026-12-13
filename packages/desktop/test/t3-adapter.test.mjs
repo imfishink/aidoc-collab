@@ -68,8 +68,8 @@ test("T3 仅使用本机启用绑定，并对每次保存只发送一次", async
   assert.equal(messages.length, 6);
   for (const { args, message } of messages) {
     assert.deepEqual(args, ["thread", "send", "--json", binding.threadId, "-"]);
-    for (const text of [document, record.submissionId, outboxPath, "0 条改动、0 条批注、0 个分组", "请再检查一遍"]) {
-      assert.ok(message.includes(text));
+    for (const text of [document, record.submissionId, outboxPath, "0 条改动、0 条批注、0 条拒绝反馈", "请再检查一遍"]) {
+      assert.ok(message.includes(text), text);
     }
   }
   assert.equal(await readFile(outboxPath, "utf8"), outbox);

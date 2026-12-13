@@ -139,7 +139,10 @@ export async function startBridge(handlers: BridgeHandlers) {
     async close() {
       for (const client of clients.clients) client.terminate();
       clients.close();
-      await new Promise<void>((done) => server.close(() => done()));
+      await new Promise<void>((done) => {
+        server.close(() => done());
+        server.closeAllConnections();
+      });
       try {
         const existing = JSON.parse(await readFile(discoveryPath, "utf8"));
         if (existing.token === token) await rm(discoveryPath, { force: true });

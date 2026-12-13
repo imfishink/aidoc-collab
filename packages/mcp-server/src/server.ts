@@ -43,7 +43,9 @@ function submissionMessage(submission: HumanSubmissionSummary, note?: string) {
     changes += group.changes.length;
     comments += group.comments.length;
   }
-  const message = `已收到人工审阅（基于 ${submission.versionId}），共 ${submission.groups.length} 个理由分组、${changes} 条改动、${comments} 条批注。`;
+  const rejected = submission.rejectedSuggestions?.length ?? 0;
+  const rejectionCount = rejected > 0 ? `、${rejected} 条拒绝反馈` : "";
+  const message = `已收到人工审阅（基于 ${submission.versionId}），共 ${submission.groups.length} 个理由分组、${changes} 条改动、${comments} 条批注${rejectionCount}。`;
   return note ? `${message} 用户留言：${note}` : message;
 }
 

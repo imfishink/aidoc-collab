@@ -1,0 +1,8 @@
+#!/usr/bin/env node
+try {
+  await import("../dist/cli.js");
+} catch (error) {
+  if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+  console.error("打开失败：请先在 app 目录安装依赖并运行 npm run build。");
+  process.exitCode = 1;
+}

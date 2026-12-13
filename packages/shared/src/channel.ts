@@ -18,6 +18,14 @@ export interface InboxSuggestionRequest {
   createdAt: string;
 }
 
+export interface OpenRequestFile {
+  schemaVersion: 1;
+  requestId: string;
+  documentPath: string;
+  inboxRequestId?: string;
+  createdAt: string;
+}
+
 export interface OutboxHumanSubmission extends ReviewSubmissionRecord {
   schemaVersion: 1;
 }
@@ -88,6 +96,121 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function hasOnlyFields(value: Record<string, unknown>, fields: readonly string[]): boolean {
   return Object.keys(value).every((field) => fields.includes(field));
+}
+
+export function isOpenRequestId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function isOpenRequestFile(value: unknown): value is OpenRequestFile {
+  return isRecord(value)
+    && hasOnlyFields(value, ["schemaVersion", "requestId", "documentPath", "inboxRequestId", "createdAt"])
+    && value.schemaVersion === 1
+    && isOpenRequestId(value.requestId)
+    && isDocumentPath(value.documentPath)
+    && (value.inboxRequestId === undefined || isChannelId(value.inboxRequestId))
+    && isNonEmptyString(value.createdAt);
+}
+
+async function openRequestDirectory(root: string, create: boolean): Promise<string> {
+  const fs = process.getBuiltinModule("node:fs/promises");
+  const path = process.getBuiltinModule("node:path");
+  let directory = root;
+  for (const name of [".aidoc", "open"]) {
+    directory = path.join(directory, name);
+    if (create) {
+      await fs.mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+    }
+    const entry = await fs.lstat(directory);
+    if (!entry.isDirectory()) throw new Error("打开请求目录必须是真实目录，不能使用符号链接。");
+  }
+  return directory;
+}
+
+async function resolveOpenDocument(root: string, documentPath: string): Promise<string> {
+  const fs = process.getBuiltinModule("node:fs/promises");
+  const path = process.getBuiltinModule("node:path");
+  const resolved = await fs.realpath(path.resolve(root, documentPath)).catch((error: NodeJS.ErrnoException) => {
+    throw new Error(`无法定位打开请求中的文档（${error.code ?? "路径错误"}）：${documentPath}`, { cause: error });
+  });
+  const relative = path.relative(root, resolved);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw new Error("打开请求中的文档必须位于工作区内。");
+  }
+  if (!(await fs.stat(resolved)).isFile()) throw new Error("打开请求中的文档必须是普通文件。");
+  return resolved;
+}
+
+/** 先校验文档，再原子发布工作区内的打开索引。 */
+export async function writeOpenRequest(workspaceRoot: string, request: OpenRequestFile): Promise<void> {
+  if (!isOpenRequestFile(request)) throw new TypeError("打开请求不符合文件通道协议。");
+  const { requestId, documentPath, inboxRequestId, createdAt } = request;
+  const fs = process.getBuiltinModule("node:fs/promises");
+  const path = process.getBuiltinModule("node:path");
+  const root = await fs.realpath(workspaceRoot);
+  const document = await resolveOpenDocument(root, documentPath);
+  const directory = await openRequestDirectory(root, true);
+  const target = path.join(directory, requestId + ".json");
+  const temporary = target + "." + process.getBuiltinModule("node:crypto").randomUUID() + ".tmp";
+  const contents: OpenRequestFile = {
+    schemaVersion: 1, requestId, documentPath: document, createdAt,
+    ...(inboxRequestId === undefined ? {} : { inboxRequestId }),
+  };
+  const file = await fs.open(temporary, "wx", 0o600);
+  try {
+    try {
+      await file.writeFile(JSON.stringify(contents, null, 2) + "\n", "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await fs.rename(temporary, target);
+  } catch (error) {
+    await fs.unlink(temporary);
+    throw error;
+  }
+}
+
+/** 未找到索引时返回 undefined，已找到但格式或路径无效时抛错。 */
+export async function readOpenRequest(workspaceRoot: string, requestId: string): Promise<OpenRequestFile | undefined> {
+  if (!isOpenRequestId(requestId)) throw new TypeError("打开请求 ID 必须是合法的 UUID。");
+  const fs = process.getBuiltinModule("node:fs/promises");
+  const path = process.getBuiltinModule("node:path");
+  const root = await fs.realpath(workspaceRoot);
+  const directory = await openRequestDirectory(root, false).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!directory) return undefined;
+  const target = path.join(directory, requestId + ".json");
+  const entry = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!entry) return undefined;
+  if (!entry.isFile()) throw new Error("打开请求索引必须是普通文件，不能使用符号链接。");
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = process.getBuiltinModule("node:fs").constants;
+  const file = await fs.open(target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  let raw: string;
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("打开请求索引必须是普通文件。");
+    raw = await file.readFile("utf8");
+  } finally {
+    await file.close();
+  }
+  let request: unknown;
+  try {
+    request = JSON.parse(raw);
+  } catch {
+    throw new Error(`打开请求 ${requestId} 不是有效的 JSON。`);
+  }
+  if (!isOpenRequestFile(request) || request.requestId !== requestId) {
+    throw new Error(`打开请求 ${requestId} 不符合文件通道协议。`);
+  }
+  return { ...request, documentPath: await resolveOpenDocument(root, request.documentPath) };
 }
 
 function isAuthor(value: unknown): boolean {

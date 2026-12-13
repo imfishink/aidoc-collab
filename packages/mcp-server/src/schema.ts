@@ -76,6 +76,17 @@ const submissionItems = {
   comments: z.array(revisionItem),
 };
 
+const rejectedSuggestionFeedback = z.strictObject({
+  id: z.string(),
+  itemId: z.string(),
+  groupId: z.string().optional(),
+  groupTitle: z.string().optional(),
+  originalText: z.string(),
+  proposedText: z.string(),
+  reason: z.string(),
+  rejectedAt: z.string(),
+});
+
 export const humanSubmittedEvent = z.object({
   type: z.literal("human_submitted"),
   filePath: z.string(),
@@ -87,5 +98,6 @@ export const humanSubmittedEvent = z.object({
     markdown: z.string(),
     groups: z.array(z.object({ group: reasonGroup, ...submissionItems })),
     ungrouped: z.object(submissionItems),
+    rejectedSuggestions: z.array(rejectedSuggestionFeedback).optional(),
   }),
 });

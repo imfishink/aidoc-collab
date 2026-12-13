@@ -3,12 +3,13 @@ import type { CSSProperties } from "react";
 import {
   applyAcceptedRevisions, createQuoteAnchor, GROUP_COLOR_PALETTE, pushVersionSnapshot,
 } from "@aidoc-collab/shared";
-import type { GroupColorToken, ReasonGroup, RevisionItem } from "@aidoc-collab/shared";
+import type { GroupColorToken, ReasonGroup, RejectedSuggestionFeedback, RevisionItem } from "@aidoc-collab/shared";
 import {
   Check, ChevronDown, ChevronRight, Eye, FileText, FolderOpen, GitBranch, MessageSquare,
   PenLine, Send, Sparkles, Unplug,
 } from "lucide-react";
 import type { DesktopApi, DesktopSession, DesktopSubmission, DraftRequest } from "../electron/api";
+import { pendingAiSuggestions, submissionCount } from "../electron/review-state";
 import { demoSession } from "./demo";
 import { DocEditor, itemTarget } from "./DocEditor";
 import { humanWorking, scanChanges } from "./revisions";
@@ -33,11 +34,13 @@ function humanOnly(snapshot: DesktopSession | null) {
   return {
     groups: snapshot?.review.activeGroups.filter(({ author }) => author === "human") ?? [],
     items: snapshot?.review.activeItems.filter(({ author, status }) => author === "human" && status === "pending") ?? [],
+    rejections: snapshot?.review.pendingRejections ?? [],
   };
 }
 
 interface Draft extends Pick<DraftRequest, "groups" | "items"> {
   base: string;
+  rejections: RejectedSuggestionFeedback[];
 }
 
 function tint(color: string): CSSProperties {
@@ -60,9 +63,7 @@ function App() {
   const [session, setSession] = useState(initial);
   const [draft, setDraft] = useState(() => humanOnly(initial));
   const [versionId, setVersionId] = useState("");
-  const [historyMode, setHistoryMode] = useState<"ai" | "human" | null>(null);
   const [clean, setClean] = useState(false);
-  const [mode, setMode] = useState<"ai" | "human">(demo === "ai" ? "ai" : "human");
   const [selected, setSelected] = useState<string | null>(demo === "ai" ? "A" : null);
   const [hovered, setHovered] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -70,11 +71,13 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [rejecting, setRejecting] = useState<{ target: string; reason: string } | null>(null);
+  const [editingRejection, setEditingRejection] = useState<{ id: string; reason: string } | null>(null);
   const sessionRef = useRef(initial);
   const fileStates = useRef(new Map<string, DesktopSession>());
   const pending = useRef(new Map<string, Draft>());
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const saving = useRef(Promise.resolve());
+  const closing = useRef(false);
   const api = window.aidoc;
 
   function storeSession(next: DesktopSession | null) {
@@ -86,7 +89,8 @@ function App() {
   function activate(next: DesktopSession) {
     const previous = sessionRef.current;
     const switched = previous?.review.documentPath !== next.review.documentPath;
-    const hasAi = next.review.activeItems.some(({ author, status }) => author === "ai" && status === "pending");
+    const known = fileStates.current.get(next.review.documentPath);
+    if (known && next.review.updatedAt < known.review.updatedAt) return;
     const local = pending.current.get(next.review.documentPath);
     if (switched && previous) void flush(previous.review.documentPath).catch(showError);
     storeSession(next);
@@ -100,14 +104,16 @@ function App() {
     setDraft(local?.base === baseOf(next) ? local : humanOnly(next));
     if (switched || previous?.review.currentVersionId !== next.review.currentVersionId) {
       setVersionId("");
-      setHistoryMode(null);
       setSelected(null);
       setHovered(null);
       setExpanded(null);
       setChecked([]);
-      setMode(hasAi ? "ai" : "human");
+      setRejecting(null);
+      setEditingRejection(null);
       setStatus("");
-    } else if (!hasAi) setMode("human");
+      if (switched || pendingAiSuggestions(previous?.review).length === 0) setClean(false);
+      if (pendingAiSuggestions(previous?.review).length && !pendingAiSuggestions(next.review).length) setClean(false);
+    }
   }
 
   function showError(error: unknown) {
@@ -125,35 +131,59 @@ function App() {
     void api.current().then((existing) => {
       if (!received && existing) activate(existing);
     }).catch(showError);
-    return unsubscribe;
+    function saveBeforeClose(event: BeforeUnloadEvent) {
+      if (!pending.current.size) return;
+      event.preventDefault();
+      event.returnValue = false;
+      if (closing.current) return;
+      closing.current = true;
+      void (async () => {
+        while (pending.current.size) {
+          for (const path of pending.current.keys()) await flush(path);
+        }
+        window.close();
+      })().catch(showError).finally(() => { closing.current = false; });
+    }
+    window.addEventListener("beforeunload", saveBeforeClose);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("beforeunload", saveBeforeClose);
+    };
   }, [api]);
 
   function flush(path: string) {
-    clearTimeout(timer.current);
     const task = saving.current.then(async () => {
       const data = pending.current.get(path);
       const known = fileStates.current.get(path);
-      if (!api || !data || !known) return;
+      if (!data) return;
+      if (!api || !known) throw new Error("当前草稿无法保存，请重新打开文档");
       if (data.base !== baseOf(known)) throw new Error("原稿已变更，草稿暂留在当前窗口");
-      const next = await api.saveDraft({ filePath: path, updatedAt: known.review.updatedAt, groups: data.groups, items: data.items });
+      const next = await api.saveDraft({
+        filePath: path, updatedAt: known.review.updatedAt, groups: data.groups, items: data.items,
+        pendingRejections: data.rejections.map(({ id, reason }) => ({ id, reason })),
+      });
       if (pending.current.get(path) === data) pending.current.delete(path);
-      if (sessionRef.current?.review.documentPath === path) storeSession(next);
-      else fileStates.current.set(path, next);
-      setStatus("草稿已保存");
+      const latest = fileStates.current.get(path);
+      if (!latest || next.review.updatedAt >= latest.review.updatedAt) {
+        if (sessionRef.current?.review.documentPath === path) {
+          storeSession(next);
+          setStatus("草稿已保存");
+        } else fileStates.current.set(path, next);
+      }
     });
     saving.current = task.catch(() => undefined);
     return task;
   }
 
-  function changeDraft(next: Pick<Draft, "groups" | "items">) {
+  function changeDraft(changes: Partial<Omit<Draft, "base">>) {
+    const next = { ...draft, ...changes };
     setDraft(next);
     const current = sessionRef.current;
     if (!current || current.review.documentPath === initial?.review.documentPath) return;
     const filePath = current.review.documentPath;
     pending.current.set(filePath, { ...next, base: baseOf(current) });
     setStatus("正在保存…");
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => { void flush(filePath).catch(showError); }, 150);
+    void flush(filePath).catch(showError);
   }
 
   async function openFile() {
@@ -170,16 +200,16 @@ function App() {
   const historical = Boolean(snapshot && snapshot.id !== currentVersion?.id);
   const base = (historical ? snapshot : currentVersion)?.markdown ?? "";
   const snapshotHasAi = snapshot?.items.some(({ author }) => author === "ai");
-  const snapshotHasHuman = snapshot?.items.some(({ author }) => author === "human");
-  const snapshotMode = snapshotHasAi && !snapshotHasHuman ? "ai" : snapshotHasHuman && !snapshotHasAi ? "human" : snapshot?.author;
-  const displayMode = historical ? historyMode ?? snapshotMode : mode;
-  const aiItems = (historical ? snapshot!.items : review?.activeItems ?? [])
-    .filter(({ author, status }) => author === "ai" && (historical || status === "pending"));
+  const pendingAi = pendingAiSuggestions(review);
+  const reviewingAi = pendingAi.length > 0;
+  const displayMode = (historical ? snapshotHasAi : reviewingAi) ? "ai" : "human";
+  const aiItems = historical ? snapshot!.items.filter(({ author }) => author === "ai") : pendingAi;
   const humanItems = historical ? snapshot!.items.filter(({ author }) => author === "human") : draft.items;
-  const shown = displayMode === "ai" ? aiItems : humanItems;
-  const groups = (historical ? snapshot!.groups : displayMode === "ai" ? review?.activeGroups ?? [] : draft.groups)
-    .filter(({ author }) => author === displayMode);
-  const canEdit = !historical && !clean && displayMode === "human";
+  const showHuman = displayMode === "human" || (historical && humanItems.length > 0);
+  const shown = historical ? snapshot!.items : reviewingAi ? aiItems : humanItems;
+  const groups = historical ? snapshot!.groups : reviewingAi ? review?.activeGroups ?? [] : draft.groups;
+  const canEdit = !historical && !clean && !reviewingAi && !busy;
+  const toSubmit = submissionCount(reviewingAi, draft.items, draft.rejections.length);
   const humanView = displayMode === "human" ? humanWorking(base, humanItems.filter(({ status }) => status !== "rejected")) : undefined;
   const cleanMarkdown = displayMode === "ai"
     ? applyAcceptedRevisions(base, aiItems.filter(({ status }) => status !== "rejected").map((item) => ({ ...item, status: "accepted" }))).markdown
@@ -252,7 +282,7 @@ function App() {
       .find((input) => input.dataset.reason === group.id)?.focus());
   }
 
-  async function decide(ids: string[], decision: "accepted" | "rejected") {
+  async function decide(ids: string[], decision: "accepted" | "rejected", reason?: string) {
     if (!session || historical || !ids.length || busy) return;
     const path = session.review.documentPath;
     setBusy(true);
@@ -271,18 +301,28 @@ function App() {
         const versions = old.versions.map((version) => version.id === old.currentVersionId
           ? { ...version, groups: old.activeGroups, items: updated }
           : version);
-        activate({ ...visible, review: pushVersionSnapshot({ ...old, versions }, {
+        const rejections = decision === "rejected" && reason?.trim() ? chosen.map((item) => ({
+          id: crypto.randomUUID(), itemId: item.id, originalText: item.originalText, proposedText: item.proposedText,
+          reason: reason.trim(), rejectedAt: new Date().toISOString(),
+        })) : [];
+        activate({ ...visible, review: pushVersionSnapshot({
+          ...old, versions, pendingRejections: [...(old.pendingRejections ?? []), ...rejections],
+        }, {
           author: "human", summary: decision === "accepted" ? "采纳修订" : "拒绝修订", markdown: result.markdown,
           groups: old.activeGroups, items: updated.filter(({ status }) => status === "pending"),
         }) });
-      } else if (api) activate(await api.decide({ filePath: path, updatedAt: visible.review.updatedAt, ids, status: decision }));
+      } else if (api) activate(await api.decide({
+        filePath: path, updatedAt: visible.review.updatedAt, ids, status: decision,
+        ...(reason === undefined ? {} : { reason }),
+      }));
+      setRejecting(null);
       setStatus(decision === "accepted" ? "已采纳修订" : "已拒绝修订");
     } catch (error) { showError(error); }
     finally { setBusy(false); }
   }
 
   async function submit() {
-    if (!session || historical || !draft.items.length || busy) return;
+    if (!session || historical || !toSubmit || busy) return;
     const path = session.review.documentPath;
     setBusy(true);
     setFeedback("");
@@ -293,12 +333,13 @@ function App() {
       if (path === initial?.review.documentPath) {
         const next = { ...current };
         delete next.waitId;
-        storeSession(next);
+        activate({ ...next, review: { ...next.review, pendingRejections: [] } });
         setStatus(current.waitId ? "已提交给 AI" : "演示修订已保存");
       } else if (api) {
         setStatus("正在提交…");
+        const { groups, items } = humanOnly(current);
         const result = await api.submit({
-          filePath: path, updatedAt: current.review.updatedAt, ...humanOnly(current),
+          filePath: path, updatedAt: current.review.updatedAt, groups, items,
           ...(current.waitId ? { waitId: current.waitId } : {}),
         });
         if (sessionRef.current?.review.documentPath === path) setStatus(submissionStatus(result, !!current.waitId));
@@ -308,14 +349,30 @@ function App() {
   }
 
   const active = hovered ?? selected;
-  const availableAi = review?.activeItems.some(({ author, status }) => author === "ai" && status === "pending");
-  const canSwitchMode = historical ? snapshotHasAi && snapshotHasHuman : availableAi;
   const title = session?.title ?? (review ? fileName(review.documentPath) : undefined);
   const realPath = review && review.documentPath !== initial?.review.documentPath ? review.documentPath : undefined;
   const inboxConflicts = session?.inboxConflicts ?? 0;
-  const currentLabel = currentVersion?.author === "ai" && review
-    ? (review.versions.at(-2)?.label ?? "v1") + " → " + currentVersion.label + "（AI 建议）"
-    : currentVersion?.label ?? "版本历史";
+  const inboxQueued = session?.inboxQueued ?? 0;
+  const currentLabel = currentVersion?.label ?? "版本历史";
+
+  function rejectionForm(target: string, ids: string[]) {
+    if (rejecting?.target !== target) return null;
+    return <form className="rejection-form" onSubmit={(event) => {
+      event.preventDefault();
+      void decide(ids, "rejected", rejecting.reason);
+    }}>
+      <input autoFocus aria-label="拒绝理由" placeholder="选填：告诉 AI 为什么拒绝，直接回车跳过"
+        value={rejecting.reason} disabled={busy} onChange={(event) => setRejecting({ target, reason: event.target.value })}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
+          if (event.key === "Escape") setRejecting(null);
+        }} />
+      <div className="rejection-actions">
+        <button className="secondary" type="button" disabled={busy} onClick={() => setRejecting(null)}>取消</button>
+        <button className="primary" type="submit" disabled={busy}>确认拒绝</button>
+      </div>
+    </form>;
+  }
 
   const humanRow = (item: RevisionItem) => <div key={item.id} className={"human-row" + (active === itemTarget(item) ? " focused" : "")}
     data-target={itemTarget(item)} onMouseEnter={() => hover(itemTarget(item), "panel")} onMouseLeave={() => setHovered(null)}>
@@ -332,7 +389,7 @@ function App() {
       onChange={(event) => changeDraft({ ...draft, items: draft.items.map((candidate) => candidate.id === item.id ? { ...candidate, note: event.target.value } : candidate) })} />}
   </div>;
 
-  return <main className={"app" + (inboxConflicts ? " has-inbox-conflict" : "")}>
+  return <main className={"app" + (inboxConflicts || inboxQueued ? " has-inbox-conflict" : "")}>
     <header className={"title-bar" + (query.get("platform") === "darwin" ? " mac" : "")}>
       <span className="app-symbol"><FileText size={15} strokeWidth={2} /></span>
       <span>AI协作文档</span>
@@ -346,9 +403,10 @@ function App() {
         <GitBranch size={16} />
         <select value={versionId} aria-label="版本历史" disabled={!review} onChange={(event) => {
           setVersionId(event.target.value);
-          setHistoryMode(null);
           setSelected(null);
           setExpanded(null);
+          setRejecting(null);
+          setEditingRejection(null);
         }}>
           <option value="">{currentLabel}</option>
           {review?.versions.filter(({ id }) => id !== currentVersion?.id).map((version) => <option value={version.id} key={version.id}>
@@ -361,40 +419,36 @@ function App() {
         <Eye size={18} />纯净预览
       </button>
       <div className="toolbar-spacer" />
+      {session && !historical && <span className={"review-stage" + (reviewingAi ? " pending" : "")}>
+        <i aria-hidden="true" />{reviewingAi ? "待审 AI 建议 · " + pendingAi.length + " 处" : "人工修订"}
+      </span>}
       <T3Binding key={realPath} api={api} filePath={realPath} waiting={Boolean(session?.waitId)} />
-      {canSwitchMode && <button className="control switch-mode" type="button" onClick={() => {
-        const next = displayMode === "ai" ? "human" : "ai";
-        if (historical) setHistoryMode(next);
-        else setMode(next);
-        setSelected(null);
-        setHovered(null);
-        setExpanded(null);
-      }}>
-        {displayMode === "ai" ? <PenLine size={15} /> : <Sparkles size={15} />}{displayMode === "ai" ? "人工修订" : "AI 建议"}
-      </button>}
-      {session && <button type="button" className="primary main-action" disabled={busy || historical || !shown.length}
-        onClick={() => void (displayMode === "ai" ? decide(aiItems.map(({ id }) => id), "accepted") : submit())}>
-        {displayMode === "ai" ? <Check size={17} /> : <Send size={15} />}
-        {displayMode === "ai" ? "全部采纳" : "提交给 AI (" + humanItems.length + ")"}
+      {session && <button type="button" className="primary main-action" disabled={busy || historical || !(reviewingAi ? pendingAi.length : toSubmit)}
+        onClick={() => void (reviewingAi ? decide(pendingAi.map(({ id }) => id), "accepted") : submit())}>
+        {reviewingAi ? <Check size={17} /> : <Send size={15} />}
+        {reviewingAi ? "全部采纳" : "提交给 AI (" + toSubmit + ")"}
       </button>}
     </div>
-    {inboxConflicts > 0 && <div className="inbox-conflict" role="status">
-      {inboxConflicts} 条 AI 建议与当前文档版本不一致。草稿已保留，可请 AI 基于当前版本重新提交。
+    {(inboxConflicts > 0 || inboxQueued > 0) && <div className="inbox-conflict" role="status">
+      {inboxQueued > 0 && <div>{inboxQueued} 份新一轮建议正在排队。{reviewingAi ? "请先审完当前建议。" : "提交拒绝反馈后继续。"}</div>}
+      {inboxConflicts > 0 && <div>{inboxConflicts} 条 AI 建议与当前文档版本不一致。草稿已保留，可请 AI 基于当前版本重新提交。</div>}
     </div>}
     {session ? <div className="workspace">
       <DocEditor key={review!.documentPath} base={base} markdown={clean ? cleanMarkdown : humanView?.markdown ?? base}
         items={clean ? [] : shown} groups={groups} humanRanges={humanView?.ranges}
         editable={canEdit} active={active} onHover={(target) => hover(target, "editor")} onFocusGroup={(target) => highlight(target, "editor")}
         onChange={edit} onComment={comment} />
-      <aside className="reason-panel" aria-label={displayMode === "ai" ? "AI 修订原因" : "人工修订与理由"}>
+      <aside className="reason-panel" aria-labelledby="reasons-heading">
         <div className="panel-title">
           {displayMode === "ai" ? <Sparkles size={23} /> : <MessageSquare size={22} />}
-          <h2>{displayMode === "ai" ? "AI 修订原因" : "人工修订与理由"}</h2>
+          <h2 id="reasons-heading">{displayMode === "ai" ? (showHuman ? "修订与理由" : "AI 修订原因") : "人工修订与理由"}</h2>
           {historical && <span className="version-status">{snapshot?.label} 只读</span>}
           {displayMode === "human" && !historical && <span className="panel-count">{humanItems.length} 处</span>}
+          {reviewingAi && !historical && <button className="secondary reject-all" type="button" disabled={busy}
+            onClick={() => void decide(pendingAi.map(({ id }) => id), "rejected")}>全部拒绝</button>}
         </div>
         <div className="reason-scroll">
-          {displayMode === "ai" && groups.map((group) => {
+          {displayMode === "ai" && groups.filter(({ author }) => author === "ai").map((group) => {
             const items = aiItems.filter(({ groupId }) => groupId === group.id);
             if (!items.length) return null;
             return <section key={group.id} data-target={group.id}
@@ -417,15 +471,17 @@ function App() {
                 <button className={active === group.id ? "primary" : "secondary"} type="button" disabled={busy}
                   onClick={() => void decide(items.map(({ id }) => id), "accepted")}>{items.length > 1 ? "整组采纳" : "采纳"}</button>
                 <button className="secondary" type="button" disabled={busy}
-                  onClick={() => void decide(items.map(({ id }) => id), "rejected")}>{items.length > 1 ? "整组拒绝" : "拒绝"}</button>
+                  onClick={() => setRejecting({ target: "group:" + group.id, reason: "" })}>{items.length > 1 ? "整组拒绝" : "拒绝"}</button>
               </div>}
+              {!historical && rejectionForm("group:" + group.id, items.map(({ id }) => id))}
               {expanded === group.id && <div className="reason-details">{items.map((item) => <div className="ai-row" key={item.id}>
                 <button type="button" className="ai-excerpt" onClick={() => highlight(group.id, "panel", item.id)}>{item.proposedText || item.originalText}</button>
                 {historical ? <small>{{ pending: "待处理", accepted: "已采纳", rejected: "已拒绝" }[item.status]}</small>
                   : <div className="item-actions">
                     <button type="button" disabled={busy} onClick={() => void decide([item.id], "accepted")}>采纳</button>
-                    <button type="button" disabled={busy} onClick={() => void decide([item.id], "rejected")}>拒绝</button>
+                    <button type="button" disabled={busy} onClick={() => setRejecting({ target: "item:" + item.id, reason: "" })}>拒绝</button>
                   </div>}
+                {!historical && rejectionForm("item:" + item.id, [item.id])}
               </div>)}</div>}
             </section>;
           })}
@@ -434,11 +490,44 @@ function App() {
             {item.note && <p className="reason-copy">{item.note}</p>}
             {!historical && <div className="group-actions">
               <button className="secondary" type="button" disabled={busy} onClick={() => void decide([item.id], "accepted")}>采纳</button>
-              <button className="secondary" type="button" disabled={busy} onClick={() => void decide([item.id], "rejected")}>拒绝</button>
+              <button className="secondary" type="button" disabled={busy} onClick={() => setRejecting({ target: "item:" + item.id, reason: "" })}>拒绝</button>
             </div>}
+            {!historical && rejectionForm("item:" + item.id, [item.id])}
           </section>)}
-          {displayMode === "human" && <>
-            {groups.map((group) => {
+          {showHuman && <>
+            {!historical && draft.rejections.length > 0 && <section className="rejected-section" aria-label="拒绝反馈">
+              <h3>拒绝反馈 ({draft.rejections.length})</h3>
+              {draft.rejections.map((rejection) => <article key={rejection.id} className="reason-card rejected-card">
+                {rejection.groupTitle && <strong>{rejection.groupTitle}</strong>}
+                <p className="excerpt">{rejection.proposedText || rejection.originalText}</p>
+                {editingRejection?.id === rejection.id ? <form className="rejection-form" onSubmit={(event) => {
+                  event.preventDefault();
+                  const reason = editingRejection.reason.trim();
+                  if (!reason || busy) return;
+                  changeDraft({ rejections: draft.rejections.map((item) => item.id === rejection.id ? { ...item, reason } : item) });
+                  setEditingRejection(null);
+                }}>
+                  <input autoFocus aria-label="编辑拒绝理由" value={editingRejection.reason} disabled={busy}
+                    onChange={(event) => setEditingRejection({ id: rejection.id, reason: event.target.value })}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
+                      if (event.key === "Escape") setEditingRejection(null);
+                    }} />
+                  <div className="rejection-actions">
+                    <button className="secondary" type="button" onClick={() => setEditingRejection(null)}>取消</button>
+                    <button className="primary" type="submit" disabled={busy || !editingRejection.reason.trim()}>保存理由</button>
+                  </div>
+                </form> : <>
+                  <p className="reason-copy">{rejection.reason}</p>
+                  <div className="item-actions">
+                    <button type="button" disabled={busy} onClick={() => setEditingRejection({ id: rejection.id, reason: rejection.reason })}>编辑理由</button>
+                    <button type="button" disabled={busy}
+                      onClick={() => changeDraft({ rejections: draft.rejections.filter(({ id }) => id !== rejection.id) })}>移除理由</button>
+                  </div>
+                </>}
+              </article>)}
+            </section>}
+            {groups.filter(({ author }) => author === "human").map((group) => {
               const items = humanItems.filter(({ groupId }) => groupId === group.id);
               if (!items.length) return null;
               return <section key={group.id} className={"reason-card human-card" + (active === group.id ? " focused" : "")}

@@ -4,12 +4,12 @@ import type { FSWatcher } from "node:fs";
 import { lstat, mkdir, readFile, readdir, rename } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { getAidocChannelDir, getAidocInboxDir, validateInboxRequest } from "@aidoc-collab/shared";
-import type { ReviewDocumentFile } from "@aidoc-collab/shared";
+import type { InboxSuggestionRequest, ReviewDocumentFile } from "@aidoc-collab/shared";
 import { consumeInboxRequest, errno, RequestError } from "./store.js";
 
 interface InboxWatcherOptions {
   queue(task: () => Promise<void>): Promise<void>;
-  onScan(filePath: string, conflicts: number, review?: ReviewDocumentFile): void;
+  onScan(filePath: string, state: { conflicts: number; queued: number; review?: ReviewDocumentFile }): void;
   onError(error: unknown): void;
   pollMs?: number;
 }
@@ -58,6 +58,8 @@ export function watchInbox(filePath: string, options: InboxWatcherOptions) {
       throw error;
     });
     const conflicts = new Set<string>();
+    const waiting = new Set<string>();
+    const requests: { name: string; request: InboxSuggestionRequest }[] = [];
     let latest: ReviewDocumentFile | undefined;
     for (const entry of entries) {
       if (stopped) break;
@@ -69,18 +71,29 @@ export function watchInbox(filePath: string, options: InboxWatcherOptions) {
         catch { continue; } // 生产者可能还在写入，下一次扫描再读。
         const validated = validateInboxRequest(value);
         if (!validated.ok || validated.request.documentPath !== filePath) continue;
-        const result = await consumeInboxRequest(filePath, validated.request);
+        requests.push({ name: entry.name, request: validated.request });
+      } catch (error) {
+        if (!errno(error, "ENOENT")) options.onError(error);
+      }
+    }
+    requests.sort((a, b) => a.request.createdAt.localeCompare(b.request.createdAt) || a.name.localeCompare(b.name));
+    for (const { name, request } of requests) {
+      if (stopped) break;
+      try {
+        const result = await consumeInboxRequest(filePath, request);
         if (result.ok || result.code === "duplicate-request") {
           if (result.ok) latest = result.review;
-          await archive(inbox, entry.name);
+          await archive(inbox, name);
+        } else if (result.code === "review-in-progress") {
+          waiting.add(request.requestId);
         } else if (result.code === "version-conflict" || result.code === "session-mismatch" || result.code === "round-mismatch") {
-          conflicts.add(validated.request.requestId);
+          conflicts.add(request.requestId);
         }
       } catch (error) {
         if (!errno(error, "ENOENT") && !(error instanceof RequestError && error.status === 400)) options.onError(error);
       }
     }
-    if (!stopped) options.onScan(filePath, conflicts.size, latest);
+    if (!stopped) options.onScan(filePath, { conflicts: conflicts.size, queued: waiting.size, ...(latest ? { review: latest } : {}) });
   }
 
   function schedule() {
@@ -107,10 +120,13 @@ export function watchInbox(filePath: string, options: InboxWatcherOptions) {
 
   const poll = setInterval(schedule, options.pollMs ?? 2500);
   schedule();
-  return () => {
-    stopped = true;
-    clearInterval(poll);
-    channelWatcher?.close();
-    parentWatcher?.close();
+  return {
+    schedule,
+    stop() {
+      stopped = true;
+      clearInterval(poll);
+      channelWatcher?.close();
+      parentWatcher?.close();
+    },
   };
 }

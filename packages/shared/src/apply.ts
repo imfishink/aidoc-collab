@@ -171,5 +171,6 @@ export function summarizeHumanSubmission(review: ReviewDocumentFile): HumanSubmi
     markdown: current.markdown,
     groups: [...groupsById.values()].filter((group) => group.changes.length > 0 || group.comments.length > 0),
     ungrouped,
+    ...(review.pendingRejections?.length ? { rejectedSuggestions: review.pendingRejections } : {}),
   };
 }

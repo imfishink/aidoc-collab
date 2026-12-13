@@ -124,7 +124,7 @@ export async function detectT3Cli() {
 }
 
 function submissionMessage(record: ReviewSubmissionRecord, outboxPath: string) {
-  const { groups, ungrouped } = record.submission;
+  const { groups, ungrouped, rejectedSuggestions } = record.submission;
   const { changes, comments } = groups.reduce((total, group) => ({
     changes: total.changes + group.changes.length,
     comments: total.comments + group.comments.length,
@@ -134,7 +134,7 @@ function submissionMessage(record: ReviewSubmissionRecord, outboxPath: string) {
     "文档：" + record.documentPath,
     "submissionId：" + record.submissionId,
     "提交文件：" + outboxPath,
-    `本次有 ${changes} 条改动、${comments} 条批注、${groups.length} 个分组。`,
+    `本次有 ${changes} 条改动、${comments} 条批注、${rejectedSuggestions?.length ?? 0} 条拒绝反馈。`,
     "用户留言：" + (record.note?.trim() || "无"),
   ].join("\n");
 }

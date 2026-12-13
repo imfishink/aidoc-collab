@@ -25,6 +25,7 @@ import type {
   BridgeSubmitHumanRequest,
   BridgeSubmitHumanResponse,
   BridgeWsEvent,
+  RejectedSuggestionFeedback,
 } from "../src/index.js";
 
 test("本机发现路径默认使用当前用户目录，并允许测试传入目录", () => {
@@ -147,4 +148,41 @@ test("伴生 JSON Schema 兼容 v1 原文件及可选的正式提交历史", () 
   equal(validate({ ...review, processedRequestIds: ["req-1", "req-1"] }), false);
   equal(validate({ ...review, submissions: [{ ...submission, baseMarkdownHash: "bad" }] }), false);
   equal(validate({ ...review, submissions: [{ ...submission, submission: { markdown: "缺少字段" } }] }), false);
+});
+
+test("未提交的拒绝理由可从伴生文件恢复，并随正式提交单独冻结", () => {
+  const schema = JSON.parse(readFileSync(new URL("../review-document.schema.json", import.meta.url), "utf8"));
+  const ajv = new Ajv2020().addSchema(schema, "review");
+  const validate = ajv.getSchema("review")!;
+  const validateSubmission = ajv.compile({ $ref: "review#/$defs/submissionRecord" });
+  const review = createInitialReviewFile("/文稿.md", "原文");
+  const feedback: RejectedSuggestionFeedback = {
+    id: "feedback-1",
+    itemId: "ai-1",
+    groupId: "ai-group",
+    groupTitle: "增加说明",
+    originalText: "原文",
+    proposedText: "附加说明",
+    reason: "原文已交代清楚",
+    rejectedAt: review.updatedAt,
+  };
+  const persisted = { ...review, pendingRejections: [feedback] };
+  ok(validate(JSON.parse(JSON.stringify(persisted))), JSON.stringify(validate.errors));
+  equal(validate({ ...persisted, pendingRejections: [{ ...feedback, reason: undefined }] }), false);
+  const submission = createSubmissionRecord({
+    submissionId: "submission-1",
+    sessionId: "session-1",
+    roundId: "round-1",
+    documentPath: review.documentPath,
+    baseVersionId: review.currentVersionId,
+    baseMarkdownHash: hashMarkdown("原文"),
+    submittedAt: review.updatedAt,
+    submission: summarizeHumanSubmission(persisted),
+  });
+  ok(validateSubmission(JSON.parse(JSON.stringify(submission))), JSON.stringify(validateSubmission.errors));
+  const expected = { ...feedback };
+  feedback.reason = "后来更改的理由";
+  deepEqual(submission.submission.rejectedSuggestions, [expected]);
+  equal(Object.isFrozen(submission.submission.rejectedSuggestions?.[0]), true);
+  equal(summarizeHumanSubmission(review).rejectedSuggestions, undefined);
 });
