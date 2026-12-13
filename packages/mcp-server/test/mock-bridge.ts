@@ -91,7 +91,8 @@ export async function startMockBridge(filePath: string, discoveryPath: string, h
     }
   });
   server.on("upgrade", (request, socket, head) => {
-    if (request.url !== BRIDGE_ROUTES.websocket || request.headers.authorization !== authorization) {
+    const path = request.url?.split("?", 1)[0];
+    if (path !== BRIDGE_ROUTES.websocket || request.headers.authorization !== authorization) {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       return;
     }

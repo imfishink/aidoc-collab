@@ -1,4 +1,3 @@
-import { isAbsolute } from "node:path";
 import { z } from "zod";
 
 const author = z.enum(["human", "ai"]);
@@ -39,16 +38,6 @@ const filePath = z.string().min(1).refine((path) => !path.includes("\0"), "文�
 const timerMs = z.int().positive().max(2_147_483_647);
 const aiGroups = z.array(reasonGroup.extend({ author: z.literal("ai") }));
 const aiItems = z.array(revisionItem.extend({ author: z.literal("ai") }));
-const summary = z.string().optional();
-const reviewOptions = {
-  title: z.string().optional(),
-  t3ThreadId: z.string().optional().describe("当前 T3 会话的 threadId，由受信任的本机桌面桥接绑定。"),
-  t3ThreadTitle: z.string().optional().describe("当前 T3 会话的标题，用于桌面端显示。"),
-  requestId: z.string().min(1).optional(),
-  groups: aiGroups.optional(),
-  items: aiItems.optional(),
-  summary,
-};
 const suggestionIds = {
   message: "原因分组和修订的编号须各自唯一，修订引用的分组须随本轮一并提供。",
 };
@@ -59,25 +48,18 @@ export const getSubmissionInput = z.object({
   submissionId: z.string().min(1).optional(),
   roundId: z.string().min(1).optional(),
 });
-export const openReviewInput = z.object({
-  filePath: filePath.refine(isAbsolute, "请输入 Markdown 文件的绝对路径"),
-  ...reviewOptions,
-  waitForUser: z.boolean().default(true),
-  timeoutMs: timerMs.default(1_800_000),
-  heartbeatMs: timerMs.default(15_000),
-}).refine(validSuggestionIds, suggestionIds);
-
 export const startReviewInput = z.object({
   filePath,
-  ...reviewOptions,
+  title: z.string().optional(),
+  t3ThreadId: z.string().optional().describe("当前 T3 会话的 threadId，由受信任的本机桌面桥接绑定。"),
+  t3ThreadTitle: z.string().optional().describe("当前 T3 会话标题，随绑定记录保存。"),
+  requestId: z.string().min(1).optional(),
+  groups: aiGroups.optional(),
+  items: aiItems.optional(),
+  summary: z.string().optional(),
   waitForUser: z.boolean().default(false),
-}).refine(validSuggestionIds, suggestionIds);
-
-export const pushAiInput = z.object({
-  filePath,
-  groups: aiGroups,
-  items: aiItems,
-  summary,
+  timeoutMs: timerMs.optional().describe("等待人工提交的时限，单位为毫秒。"),
+  heartbeatMs: timerMs.optional().describe("等待人工提交时的进度更新间隔，单位为毫秒。"),
 }).refine(validSuggestionIds, suggestionIds);
 
 function validSuggestionIds(

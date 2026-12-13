@@ -1,15 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Link2, X } from "lucide-react";
 import type { TrustedThreadBinding } from "@aidoc-collab/shared";
 import type { DesktopApi } from "../electron/api";
 
 interface Props {
-  api: DesktopApi;
-  filePath: string;
-  onBindingChange(enabled: boolean): void;
+  api: DesktopApi | undefined;
+  filePath: string | undefined;
+  waiting: boolean;
 }
 
-export function T3Binding({ api, filePath, onBindingChange }: Props) {
+export function T3Binding({ api, filePath, waiting }: Props) {
   const id = useId();
   const wrapper = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -18,7 +17,6 @@ export function T3Binding({ api, filePath, onBindingChange }: Props) {
   const [binding, setBinding] = useState<TrustedThreadBinding | null>(null);
   const [available, setAvailable] = useState<boolean>();
   const [threadId, setThreadId] = useState("");
-  const [threadTitle, setThreadTitle] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -27,9 +25,7 @@ export function T3Binding({ api, filePath, onBindingChange }: Props) {
   function update(saved: TrustedThreadBinding | null) {
     setBinding(saved);
     setThreadId(saved?.threadId ?? "");
-    setThreadTitle(saved?.threadTitle ?? "");
     setEnabled(saved?.enabled ?? true);
-    onBindingChange(saved?.enabled === true);
   }
 
   function showError(error: unknown) {
@@ -37,6 +33,7 @@ export function T3Binding({ api, filePath, onBindingChange }: Props) {
   }
 
   useEffect(() => {
+    if (!api || !filePath) return;
     let active = true;
     let received = false;
     const unsubscribe = api.onBindingChange(({ filePath: changedPath, binding }) => {
@@ -81,35 +78,30 @@ export function T3Binding({ api, filePath, onBindingChange }: Props) {
   }, [open]);
 
   async function save(remove = false) {
+    if (!api || !filePath) return;
     setBusy(true);
     setError("");
     try {
-      await api.saveBinding(filePath, remove ? null : { threadId, threadTitle, enabled });
+      await api.saveBinding(filePath, remove ? null : { threadId, enabled });
       close();
     } catch (error) { showError(error); }
     finally { setBusy(false); }
   }
 
-  const active = binding?.enabled === true;
+  const connected = waiting || binding?.enabled === true;
   return <div className="t3-binding" ref={wrapper}>
-    <button type="button" className="control t3-trigger" ref={trigger} aria-haspopup="dialog"
+    <button type="button" className={"control t3-trigger" + (connected ? " connected" : "")}
+      ref={trigger} disabled={!api || !filePath} aria-haspopup="dialog"
       aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
-      {active ? <i aria-hidden="true" /> : <Link2 size={15} />} {active ? "已绑定 T3" : "绑定 T3"}
+      <i aria-hidden="true" />{connected ? "已连 AI" : "离线"}
     </button>
     {open && <section className="t3-popover" role="dialog" aria-labelledby={id + "-title"} id={id}>
-      <div className="t3-popover-heading">
-        <strong id={id + "-title"}>绑定 T3 会话</strong>
-        <button type="button" className="t3-close" onClick={close} aria-label="关闭"><X size={16} /></button>
-      </div>
+      <strong className="t3-popover-heading" id={id + "-title"}>绑定 T3 会话</strong>
       <form onSubmit={(event) => { event.preventDefault(); if (ready && !busy && threadId.trim()) void save(); }}>
         <label className="t3-field">
           T3 threadId
           <input ref={threadField} value={threadId} onChange={(event) => setThreadId(event.target.value)}
             spellCheck={false} autoComplete="off" disabled={!ready || busy} required />
-        </label>
-        <label className="t3-field">
-          备注标题（选填）
-          <input value={threadTitle} onChange={(event) => setThreadTitle(event.target.value)} disabled={!ready || busy} />
         </label>
         <label className="t3-enable">
           <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} disabled={!ready || busy} />

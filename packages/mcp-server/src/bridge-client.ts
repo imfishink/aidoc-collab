@@ -146,7 +146,9 @@ async function launchDesktop(): Promise<BridgeAddress | undefined> {
 }
 
 export function watchSubmission(bridge: BridgeAddress, filePath: string, waitId: string, signal: AbortSignal) {
-  const socket = new WebSocket(`ws://${BRIDGE_HOST}:${bridge.port}${BRIDGE_ROUTES.websocket}`, {
+  const url = new URL(`ws://${BRIDGE_HOST}:${bridge.port}${BRIDGE_ROUTES.websocket}`);
+  url.searchParams.set("waitId", waitId);
+  const socket = new WebSocket(url, {
     headers: authHeaders(bridge),
     handshakeTimeout: REQUEST_TIMEOUT_MS,
   });
@@ -171,5 +173,5 @@ export function watchSubmission(bridge: BridgeAddress, filePath: string, waitId:
     socket.on("error", () => resolve(undefined));
     socket.once("close", () => resolve(undefined));
   });
-  return { ready, event, close: () => socket.terminate() };
+  return { ready, event, close: () => socket.close() };
 }

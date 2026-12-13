@@ -248,6 +248,18 @@ else {
     registerIpc();
     bridge = await startBridge({
       open: (request) => queue(() => openSession(request)),
+      closeWait: (waitId) => queue(async () => {
+        if (quitting) return;
+        for (const [filePath, opened] of sessions) {
+          if (opened.waitId !== waitId) continue;
+          delete opened.waitId;
+          if (current?.review.documentPath === filePath) {
+            current = session(current.review);
+            window?.webContents.send("document:changed", { session: current, opened: false });
+          }
+          break;
+        }
+      }),
       push: (request: BridgePushAiRequest) => queue(async () => {
         const { filePath, groups, items, summary, requestId } = request;
         const path = await documentPath(filePath);

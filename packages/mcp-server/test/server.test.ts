@@ -105,7 +105,7 @@ function errorText(value: unknown) {
   return first.text;
 }
 
-test("stdio 注册五个工具及能力标注，旧入口仍可非阻塞打开和查询", { timeout: 5_000 }, async (t) => {
+test("stdio 只注册三个工具，默认非阻塞打开并支持只读查询", { timeout: 5_000 }, async (t) => {
   const { filePath, discoveryPath, directory, startClient } = await fixture(t);
   let opened: BridgeOpenSessionRequest | undefined;
   const bridge = await startMockBridge(filePath, discoveryPath, { onOpen: (request) => { opened = request; } });
@@ -113,7 +113,7 @@ test("stdio 注册五个工具及能力标注，旧入口仍可非阻塞打开�
   const client = await startClient();
   const tools = (await client.listTools()).tools;
   assert.deepEqual(tools.map(({ name }) => name), [
-    "open_review_session", "start_review", "get_review_state", "get_submission", "push_ai_suggestions",
+    "start_review", "get_review_state", "get_submission",
   ]);
   const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   for (const name of ["get_review_state", "get_submission"]) {
@@ -126,11 +126,13 @@ test("stdio 注册五个工具及能力标注，旧入口仍可非阻塞打开�
   const alias = join(directory, "别名.md");
   await symlink(filePath, alias);
   const open = content(await client.callTool({
-    name: "open_review_session", arguments: { filePath: alias, title: "第一轮", waitForUser: false },
+    name: "start_review", arguments: { filePath: alias, title: "第一轮" },
   }));
   assert.equal(open.status, "opened");
   assert.equal(open.source, "bridge");
-  assert.deepEqual(opened, { filePath, title: "第一轮", waitId: open.waitId });
+  assert.deepEqual(opened, { filePath, title: "第一轮" });
+  assert.match(String(open.requestId), /^[a-f0-9-]{36}$/);
+  assert.equal(open.waitId, undefined);
 
   const state = content(await client.callTool({ name: "get_review_state", arguments: { filePath } }));
   assert.equal(state.source, "bridge");
@@ -270,24 +272,6 @@ test("start_review 默认先推后打开并立即返回，同一 requestId 重�
   assert.deepEqual(saved.versions.map(({ id }) => id), ["v1", "v2"]);
 });
 
-test("旧打开入口可一步推送并打开，缺省 requestId 自动生成", { timeout: 5_000 }, async (t) => {
-  const { filePath, discoveryPath, startClient } = await fixture(t);
-  const bridge = await startMockBridge(filePath, discoveryPath, {
-    onOpen(request, _response, review) {
-      assert.ok(request.waitId);
-      assert.equal(review.currentVersionId, "v2");
-      assert.deepEqual(review.activeItems, suggestions.items);
-    },
-  });
-  t.after(() => bridge.close());
-  const client = await startClient();
-  const output = content(await client.callTool({
-    name: "open_review_session", arguments: { filePath, waitForUser: false, ...suggestions },
-  }));
-  assert.equal(output.status, "opened");
-  assert.match(String(output.requestId), /^[a-f0-9-]{36}$/);
-});
-
 test("离线 start_review 原子投递标准 inbox，同一请求重试保留第一次内容", { timeout: 5_000 }, async (t) => {
   const { filePath, sidecarPath, startClient } = await fixture(t);
   const client = await startClient();
@@ -317,7 +301,7 @@ test("离线 start_review 原子投递标准 inbox，同一请求重试保留第
   assert.equal(await readFile(filePath, "utf8"), markdown);
 });
 
-test("默认等待提交，发送递增心跳并只处理匹配的文件与 waitId", { timeout: 5_000 }, async (t) => {
+test("显式等待提交时发送递增心跳并只处理匹配的文件与 waitId", { timeout: 5_000 }, async (t) => {
   const { filePath, discoveryPath, startClient } = await fixture(t);
   const opened = deferred<BridgeOpenSessionRequest>();
   const bridge = await startMockBridge(filePath, discoveryPath, { onOpen: opened.resolve });
@@ -326,8 +310,8 @@ test("默认等待提交，发送递增心跳并只处理匹配的文件与 wait
   const seenHeartbeats: number[] = [];
   const heartbeats = deferred<void>();
   const pending = client.callTool({
-    name: "open_review_session", arguments: {
-      filePath, timeoutMs: 10_000, heartbeatMs: 50, t3ThreadId: "mcp:launch:wait-review", t3ThreadTitle: "等待提交",
+    name: "start_review", arguments: {
+      filePath, waitForUser: true, timeoutMs: 10_000, heartbeatMs: 50, t3ThreadId: "mcp:launch:wait-review", t3ThreadTitle: "等待提交",
     },
   }, CallToolResultSchema, {
     timeout: 1_000,
@@ -377,7 +361,7 @@ test("提交事件先于 HTTP 响应时立即返回，留言可省略", { timeou
   });
   t.after(() => bridge.close());
   const client = await startClient();
-  const output = content(await client.callTool({ name: "open_review_session", arguments: { filePath } }));
+  const output = content(await client.callTool({ name: "start_review", arguments: { filePath, waitForUser: true } }));
   assert.equal(output.status, "submitted");
   assert.equal(output.note, null);
 });
@@ -387,7 +371,7 @@ test("在线推送保存新版本并保留 AI 对人类修订的反馈", { timeo
   const bridge = await startMockBridge(filePath, discoveryPath);
   t.after(() => bridge.close());
   const client = await startClient();
-  const output = content(await client.callTool({ name: "push_ai_suggestions", arguments: { filePath, ...suggestions } }));
+  const output = content(await client.callTool({ name: "start_review", arguments: { filePath, ...suggestions } }));
   assert.equal(output.source, "bridge");
   assert.equal(output.versionId, "v2");
   const saved = JSON.parse(await readFile(sidecarPath, "utf8")) as ReviewDocumentFile;
@@ -397,7 +381,7 @@ test("在线推送保存新版本并保留 AI 对人类修订的反馈", { timeo
   assert.equal(await readFile(filePath, "utf8"), markdown);
 });
 
-test("桥接写入后断开时要求核对版本，避免再次离线写入", { timeout: 5_000 }, async (t) => {
+test("桌面端写入后断开时提示沿用请求 ID，避免重复写入", { timeout: 5_000 }, async (t) => {
   const { filePath, discoveryPath, sidecarPath, startClient } = await fixture(t);
   const bridge = await startMockBridge(filePath, discoveryPath, {
     afterPush(response) {
@@ -407,8 +391,10 @@ test("桥接写入后断开时要求核对版本，避免再次离线写入", { 
   });
   t.after(() => bridge.close());
   const client = await startClient();
-  const response = await client.callTool({ name: "push_ai_suggestions", arguments: { filePath, ...suggestions } });
-  assert.match(errorText(response), /get_review_state/);
+  const requestId = "interrupted-push";
+  const response = await client.callTool({ name: "start_review", arguments: { filePath, requestId, ...suggestions } });
+  assert.match(errorText(response), /沿用请求 ID interrupted-push/);
+  await assert.rejects(access(getInboxRequestPath(filePath, requestId)), { code: "ENOENT" });
   const saved = JSON.parse(await readFile(sidecarPath, "utf8")) as ReviewDocumentFile;
   assert.deepEqual(saved.versions.map(({ id }) => id), ["v1", "v2"]);
 });
@@ -426,7 +412,7 @@ for (const status of ["timeout", "disconnected"] as const) {
     t.after(() => bridge.close());
     const client = await startClient();
     const response = await client.callTool({
-      name: "open_review_session", arguments: { filePath, timeoutMs: 350 },
+      name: "start_review", arguments: { filePath, waitForUser: true, timeoutMs: 350 },
     });
     const output = content(response);
     assert.equal(output.status, status);
@@ -435,46 +421,12 @@ for (const status of ["timeout", "disconnected"] as const) {
   });
 }
 
-test("离线旧推送接口创建伴生版本，并将已保存草稿归档到上一版", { timeout: 5_000 }, async (t) => {
-  const { filePath, sidecarPath, startClient } = await fixture(t);
-  const client = await startClient();
-  const first = content(await client.callTool({ name: "push_ai_suggestions", arguments: { filePath, ...suggestions } }));
-  assert.equal(first.source, "sidecar");
-  assert.equal(first.versionId, "v2");
-  const saved = JSON.parse(await readFile(sidecarPath, "utf8")) as ReviewDocumentFile;
-  assert.deepEqual(saved.versions.map(({ id }) => id), ["v1", "v2"]);
-  assert.deepEqual(saved.activeGroups, suggestions.groups);
-  assert.deepEqual(saved.activeItems, suggestions.items);
-
-  const draft = humanDraft(filePath);
-  await writeFile(sidecarPath, JSON.stringify({ ...saved, activeGroups: draft.activeGroups, activeItems: draft.activeItems }));
-  const second = content(await client.callTool({ name: "push_ai_suggestions", arguments: { filePath, ...suggestions } }));
-  assert.equal(second.versionId, "v3");
-  const state = content(await client.callTool({ name: "get_review_state", arguments: { filePath } }));
-  const review = state.review as ReviewDocumentFile;
-  assert.deepEqual(review.versions[1]?.items, draft.activeItems);
-  assert.deepEqual(review.versions[1]?.groups, draft.activeGroups);
-  assert.deepEqual(review.activeItems, suggestions.items);
-  assert.equal(await readFile(filePath, "utf8"), markdown);
-});
-
-test("多个离线 MCP 进程同时推送时保留各自的版本", { timeout: 5_000 }, async (t) => {
-  const { filePath, sidecarPath, startClient } = await fixture(t);
-  const clients = await Promise.all([startClient(), startClient(), startClient()]);
-  const results = await Promise.all(clients.map(async (client, index) => content(await client.callTool({
-    name: "push_ai_suggestions", arguments: { filePath, ...suggestions, summary: `建议 ${index}` },
-  }))));
-  assert.deepEqual(results.map(({ versionId }) => versionId).sort(), ["v2", "v3", "v4"]);
-  const review = JSON.parse(await readFile(sidecarPath, "utf8")) as ReviewDocumentFile;
-  assert.deepEqual(review.versions.slice(1).map(({ summary }) => summary).sort(), ["建议 0", "建议 1", "建议 2"]);
-});
-
 test("离线打开返回状态，等待模式给出可操作错误", { timeout: 5_000 }, async (t) => {
   const { filePath, startClient } = await fixture(t);
   const client = await startClient();
-  const response = await client.callTool({ name: "open_review_session", arguments: { filePath, waitForUser: false } });
+  const response = await client.callTool({ name: "start_review", arguments: { filePath, waitForUser: false } });
   assert.equal(content(response).status, "offline");
-  const waiting = await client.callTool({ name: "open_review_session", arguments: { filePath } });
+  const waiting = await client.callTool({ name: "start_review", arguments: { filePath, waitForUser: true } });
   assert.match(errorText(waiting), /手动启动桌面应用.*AIDOC_DESKTOP_LAUNCH_CMD/);
 });
 
@@ -487,7 +439,7 @@ test("桌面启动命令公布桥接地址后，MCP 继续打开文档", { timeo
     AIDOC_TEST_BRIDGE_STAGED: staged,
     AIDOC_DESKTOP_LAUNCH_CMD: "node -e \"require('node:fs').copyFileSync(process.env.AIDOC_TEST_BRIDGE_STAGED, process.env.AIDOC_BRIDGE_PATH)\"",
   });
-  const response = await client.callTool({ name: "open_review_session", arguments: { filePath, waitForUser: false } });
+  const response = await client.callTool({ name: "start_review", arguments: { filePath, waitForUser: false } });
   assert.equal(content(response).status, "opened");
   assert.equal(await readFile(discoveryPath, "utf8"), await readFile(staged, "utf8"));
 });
@@ -530,7 +482,7 @@ test("离线遇到无效伴生 JSON 时保留已有内容", { timeout: 5_000 }, 
   const client = await startClient();
   const raw = "{broken";
   await writeFile(sidecarPath, raw);
-  const response = await client.callTool({ name: "push_ai_suggestions", arguments: { filePath, ...suggestions } });
+  const response = await client.callTool({ name: "start_review", arguments: { filePath, ...suggestions } });
   assert.match(errorText(response), /JSON/);
   assert.equal(await readFile(sidecarPath, "utf8"), raw);
 });

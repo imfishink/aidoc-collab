@@ -1,15 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import lockfile from "proper-lockfile";
 import schema from "@aidoc-collab/shared/review-document.schema.json" with { type: "json" };
-import {
-  createInitialReviewFile,
-  getReviewSidecarPath,
-  pushVersionSnapshot,
-} from "@aidoc-collab/shared";
-import type { BridgePushAiRequest, ReviewDocumentFile, ReviewSubmissionRecord } from "@aidoc-collab/shared";
+import { createInitialReviewFile, getReviewSidecarPath } from "@aidoc-collab/shared";
+import type { ReviewDocumentFile, ReviewSubmissionRecord } from "@aidoc-collab/shared";
 
 const validator = new Ajv2020().addSchema(schema, "review-document");
 const validateReview = validator.compile<ReviewDocumentFile>({ $ref: "review-document" });
@@ -59,58 +53,4 @@ export async function readLocalSnapshot(filePath: string) {
 export async function readLocalReview(filePath: string): Promise<ReviewDocumentFile> {
   const { review } = await readLocalSnapshot(filePath);
   return review;
-}
-
-export async function pushLocalSuggestions(request: BridgePushAiRequest, signal: AbortSignal) {
-  const { filePath, groups, items, summary } = request;
-  const sidecarPath = getReviewSidecarPath(filePath);
-  signal.throwIfAborted();
-  const release = await lockfile.lock(sidecarPath, {
-    realpath: false,
-    retries: { retries: 10, minTimeout: 30, maxTimeout: 150 },
-  });
-  try {
-    const { review, markdown } = await readLocalSnapshot(filePath);
-    // 桌面端只把草稿写到活动区，开始下一轮前须把它归档到当前版本。
-    const previous = {
-      ...review,
-      versions: review.versions.map((version) => version.id === review.currentVersionId
-        ? { ...version, groups: review.activeGroups, items: review.activeItems }
-        : version),
-    };
-    const next = pushVersionSnapshot(previous, {
-      author: "ai",
-      markdown,
-      summary: summary ?? "AI 修订建议",
-      groups,
-      items,
-    });
-    signal.throwIfAborted();
-
-    const temporaryPath = `${sidecarPath}.${randomUUID()}.tmp`;
-    const mode = await stat(sidecarPath).then(
-      (file) => file.mode & 0o777,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return 0o600;
-      },
-    );
-    const temporary = await open(temporaryPath, "wx", mode);
-    try {
-      try {
-        await temporary.writeFile(JSON.stringify(next, null, 2) + "\n", "utf8");
-        await temporary.sync();
-      } finally {
-        await temporary.close();
-      }
-      signal.throwIfAborted();
-      await rename(temporaryPath, sidecarPath);
-    } catch (error) {
-      await rm(temporaryPath, { force: true });
-      throw error;
-    }
-    return next;
-  } finally {
-    await release();
-  }
 }

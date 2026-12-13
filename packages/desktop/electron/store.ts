@@ -272,13 +272,18 @@ export async function submitHuman(
   verify(review);
   const outboxPath = getOutboxSubmissionPath(draft.documentPath, record.submissionId);
   const outbox: OutboxHumanSubmission = { schemaVersion: 1, ...record };
-  await mkdir(dirname(outboxPath), { mode: 0o700, recursive: true });
-  await atomicWrite(outboxPath, JSON.stringify(outbox, null, 2) + "\n", 0o600);
+  try {
+    await mkdir(dirname(outboxPath), { mode: 0o700, recursive: true });
+    await atomicWrite(outboxPath, JSON.stringify(outbox, null, 2) + "\n", 0o600);
+  } catch (error) {
+    console.error("保存修订失败", error);
+    throw new RequestError("无法保存修订，请检查文档目录后重试", 500);
+  }
   try {
     await saveReview(review);
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new RequestError(`提交已保存至 ${outboxPath}。审阅记录更新失败（${reason}），可手动回会话继续。`, 500);
+    console.error("审阅记录更新失败", error);
+    throw new RequestError("修订已保存，但审阅记录未能更新，可回会话直接继续", 500);
   }
   return { review, record, outboxPath };
 }

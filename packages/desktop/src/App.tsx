@@ -46,13 +46,13 @@ function tint(color: string): CSSProperties {
 
 function submissionStatus({ delivery }: DesktopSubmission, connected: boolean) {
   switch (delivery.status) {
-    case "sent": return "已保存至 outbox，并通知 T3 原会话";
-    case "answered": return "已保存至 outbox，T3 原会话已答复";
-    case "queued": return "已保存至 outbox，T3 通知已进入队列";
-    case "unbound": return connected ? "已保存至 outbox，并提交给原 AI 会话" : "已保存至 outbox（未绑定 T3）";
-    case "disabled": return "已保存至 outbox（T3 自动通知已关闭）";
-    case "uncertain": return `已保存至 outbox。T3 回传待确认（${delivery.reason}），可手动回会话继续。`;
-    case "failed": return `已保存至 outbox。T3 回传未送达（${delivery.reason}），可手动回会话继续。`;
+    case "sent":
+    case "answered": return "已提交给 AI";
+    case "queued": return "已提交，AI 正在排队处理";
+    case "unbound": return connected ? "已提交给 AI" : "已保存修订（未连 AI）";
+    case "disabled": return "已保存修订（自动通知已关闭）";
+    case "uncertain":
+    case "failed": return "修订已保存，但未能自动通知 AI，可回会话直接继续";
   }
 }
 
@@ -70,8 +70,6 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [feedback, setFeedback] = useState("");
-  const [boundPath, setBoundPath] = useState("");
-  const [notes, setNotes] = useState<Record<string, string>>({});
   const sessionRef = useRef(initial);
   const fileStates = useRef(new Map<string, DesktopSession>());
   const pending = useRef(new Map<string, Draft>());
@@ -288,7 +286,6 @@ function App() {
     const path = session.review.documentPath;
     setBusy(true);
     setFeedback("");
-    const note = notes[path]?.trim();
     try {
       await flush(path);
       const current = sessionRef.current;
@@ -297,15 +294,13 @@ function App() {
         const next = { ...current };
         delete next.waitId;
         storeSession(next);
-        setStatus(current.waitId ? "已提交给原 AI 会话" : "演示修订已保存");
+        setStatus(current.waitId ? "已提交给 AI" : "演示修订已保存");
       } else if (api) {
         setStatus("正在提交…");
         const result = await api.submit({
           filePath: path, updatedAt: current.review.updatedAt, ...humanOnly(current),
           ...(current.waitId ? { waitId: current.waitId } : {}),
-          ...(note ? { note } : {}),
         });
-        setNotes((notes) => ({ ...notes, [path]: "" }));
         if (sessionRef.current?.review.documentPath === path) setStatus(submissionStatus(result, !!current.waitId));
       }
     } catch (error) { showError(error); }
@@ -317,9 +312,7 @@ function App() {
   const canSwitchMode = historical ? snapshotHasAi && snapshotHasHuman : availableAi;
   const title = session?.title ?? (review ? fileName(review.documentPath) : undefined);
   const realPath = review && review.documentPath !== initial?.review.documentPath ? review.documentPath : undefined;
-  const bound = realPath !== undefined && realPath === boundPath;
   const inboxConflicts = session?.inboxConflicts ?? 0;
-  const connectionLabel = session?.waitId ? "AI 会话已连接" : "离线模式";
   const currentLabel = currentVersion?.author === "ai" && review
     ? (review.versions.at(-2)?.label ?? "v1") + " → " + currentVersion.label + "（AI 建议）"
     : currentVersion?.label ?? "版本历史";
@@ -364,21 +357,11 @@ function App() {
         </select>
         <ChevronDown size={14} />
       </label>
-      <label className="control select-control view-control">
-        <Eye size={18} />
-        <select aria-label="正文视图" value={clean ? "clean" : "review"} disabled={!session} onChange={(event) => setClean(event.target.value === "clean")}>
-          <option value="review">完整原文修订视图</option>
-          <option value="clean">纯净成稿视图</option>
-        </select>
-        <ChevronDown size={14} />
-      </label>
-      <button type="button" className="icon-button" title="打开本地文件" aria-label="打开本地文件" onClick={() => void openFile()}>
-        <FolderOpen size={19} />
+      <button type="button" className="control view-control" aria-pressed={clean} disabled={!session} onClick={() => setClean(!clean)}>
+        <Eye size={18} />纯净预览
       </button>
       <div className="toolbar-spacer" />
-      <span className={"connection" + (session?.waitId ? " connected" : "")}><i />{connectionLabel}</span>
-      {api && realPath && <T3Binding key={realPath} api={api} filePath={realPath}
-        onBindingChange={(enabled) => setBoundPath((old) => enabled ? realPath : old === realPath ? "" : old)} />}
+      <T3Binding key={realPath} api={api} filePath={realPath} waiting={Boolean(session?.waitId)} />
       {canSwitchMode && <button className="control switch-mode" type="button" onClick={() => {
         const next = displayMode === "ai" ? "human" : "ai";
         if (historical) setHistoryMode(next);
@@ -473,14 +456,8 @@ function App() {
             {!humanItems.length && <p className="empty-reasons">{historical ? "本版没有人工修订。" : "直接改字，或划选文字添加批注。"}</p>}
           </>}
         </div>
-        {displayMode === "human" && !historical && realPath && humanItems.length > 0 &&
-          <input className="submission-note" aria-label="给 AI 留言" placeholder="给 AI 留言（选填）" value={notes[realPath] ?? ""}
-            disabled={busy} onChange={(event) => setNotes({ ...notes, [realPath]: event.target.value })} />}
-        {displayMode === "human" && !historical && <div className="panel-footer">
+        {displayMode === "human" && !historical && humanItems.length >= 2 && <div className="panel-footer">
           <button type="button" className="secondary" disabled={checked.length < 2 || busy} onClick={merge}>合并为同一理由{checked.length ? " (" + checked.length + ")" : ""}</button>
-          <button type="button" className="secondary submit-panel" disabled={!humanItems.length || busy} onClick={() => void submit()}>
-            <Send size={15} />{session.waitId || bound ? "提交给原会话" : "提交到 outbox"}
-          </button>
         </div>}
       </aside>
     </div> : <div className="empty-workspace">

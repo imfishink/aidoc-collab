@@ -9,9 +9,9 @@ description: 在 T3 Code（含 Antigravity）或其他可读写工作区的 AI �
 
 ## 首次打开与自动回传
 
-在 T3 Code 中，首次打开原稿时可用受信任的本机 MCP 调用 `start_review`，传入原稿的绝对路径 `filePath` 与当前会话的真实 `t3ThreadId`。可同时传入 `t3ThreadTitle` 和本轮建议。沿用默认的 `waitForUser: false`，打开后结束回复。首次调用所需审批由宿主决定。
+在 T3 Code 中，首次打开原稿时可用受信任的本机 MCP 调用 `start_review`，传入原稿的绝对路径 `filePath` 与当前会话的真实 `t3ThreadId`，可同时传入本轮建议。沿用默认的 `waitForUser: false`，打开后结束回复。首次调用所需审批由宿主决定。通过 MCP 查询时，用 `get_review_state` 只读查看审阅状态，用 `get_submission` 只读获取正式提交。
 
-返回 `t3Bound: true` 表示桌面端已启用绑定，右上角显示绿色「已绑定 T3」。若只投递到收件箱，自动绑定尚未得到确认。无法取得当前会话 ID 或没有本机 MCP 时，可直接按下文投递文件，由创作者在桌面端绑定或回会话通知。后续各轮按下文使用 inbox 和 outbox。创作者可点击「已绑定 T3」查看当前会话、暂停通知或解除绑定。
+返回 `t3Bound: true` 表示桌面端已启用绑定，状态按钮亮绿点并显示「已连 AI」。若只投递到收件箱，自动绑定尚未得到确认。无法取得当前会话 ID 或没有本机 MCP 时，可直接按下文投递文件，由创作者在桌面端点击「离线」手动绑定，或回会话通知。后续各轮按下文使用文件通道。创作者可点击状态按钮查看会话 ID、暂停自动通知或解除绑定。
 
 ## 1. 投递同因建议
 
@@ -63,8 +63,8 @@ description: 在 T3 Code（含 Antigravity）或其他可读写工作区的 AI �
 
 ## 2. 接收正式提交并继续
 
-1. 创作者在桌面端点「提交给原会话」后，已绑定的 T3 会话可通过原生 `t3 thread send` 收到通知。创作者也可以手动告诉你已提交。按通知中的 `submissionId` 读取当前原稿目录下的 `.aidoc/outbox/<submissionId>.json`。只有口头通知时，按发件记录的 `submittedAt` 选取该文档最新一份。核对记录的 `documentPath`，同目录下可能还有其他文档。
-2. 使用冻结的 `submission.groups[]` 和 `submission.ungrouped`，其中 `changes` 是改字，`comments` 是纯批注，`groups[].group` 保存合并后的分组理由。读取顶层 `note` 中的留言，用 `baseVersionId` 和 `submission.markdown` 理解当时的审阅基准。发件箱为空时等待创作者完成提交。
+1. 创作者在桌面端点「提交给 AI」后，已绑定的 T3 会话可通过原生 `t3 thread send` 收到通知。创作者也可以手动告诉你已提交。按通知中的 `submissionId` 读取当前原稿目录下的 `.aidoc/outbox/<submissionId>.json`。只有口头通知时，按发件记录的 `submittedAt` 选取该文档最新一份。核对记录的 `documentPath`，同目录下可能还有其他文档。
+2. 使用冻结的 `submission.groups[]` 和 `submission.ungrouped`，其中 `changes` 是改字，`comments` 是纯批注，`groups[].group` 保存合并后的分组理由。顶层 `note` 有值时一并读取。用 `baseVersionId` 和 `submission.markdown` 理解当时的审阅基准。发件箱为空时等待创作者完成提交。
 3. 按创作者反馈组织下一轮。重新读取当前原稿和伴生文件，更新锚点、版本与哈希，用新的 `requestId` 投递。对回应人工意见的分组加入 `humanFeedback`，用 `status` 标记 `accepted`、`modified` 或 `rejected`，用 `message` 说明处理理由。 `refItemIds` 可引用发件记录里的人工修订或批注 ID。
 
 ## 文件边界

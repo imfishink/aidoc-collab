@@ -88,21 +88,26 @@ async function verifyBridge() {
     }, filePath);
     await page.getByRole("button", { name: "打开本地 Markdown", exact: true }).click();
     await page.getByRole("heading", { name: "验收文档" }).waitFor();
-    assert.equal(await page.getByText("离线模式", { exact: true }).count(), 1);
+    await page.getByRole("button", { name: "离线", exact: true }).waitFor();
+    assert.equal(await page.locator(".toolbar [aria-haspopup=dialog]").count(), 1);
+    assert.equal(await page.locator(".toolbar .file-control").count(), 1);
+    assert.equal(await page.getByRole("button", { name: "打开本地文件", exact: true }).count(), 0);
+    assert.equal(await page.locator(".panel-footer").count(), 0);
     assert.deepEqual(await get(BRIDGE_ROUTES.health), { ok: true });
     assert.equal((await fetch(origin + BRIDGE_ROUTES.state)).status, 401);
     const open = await post(BRIDGE_ROUTES.openSession, { filePath, waitId: "wait-verify" });
     assert.equal(open.review.currentVersionId, "v1");
-    await page.getByText("AI 会话已连接", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "绑定 T3", exact: true }).click();
+    const connected = page.getByRole("button", { name: "已连 AI", exact: true });
+    await connected.click();
     await page.getByText("已检测到 t3 CLI", { exact: true }).waitFor();
     await page.getByLabel("T3 threadId").fill("mcp:launch:verify-test");
     await page.getByRole("button", { name: "保存", exact: true }).click();
-    await page.getByRole("button", { name: "已绑定 T3", exact: true }).waitFor();
+    await connected.waitFor();
     assert.equal(await page.locator(".article ul, .article blockquote").count(), 2);
     await selectText(page, "第一句可以写得更直接。");
     await page.keyboard.insertText("开门见山。");
     await page.locator(".article .revision.added").filter({ hasText: "开门见山" }).waitFor();
+    assert.equal(await page.locator(".panel-footer").count(), 0);
     await selectText(page, "第二句保留为批注。");
     await page.getByRole("button", { name: "仅批注" }).click();
     await page.locator(".article .revision.commented").waitFor();
@@ -110,15 +115,18 @@ async function verifyBridge() {
     await page.getByRole("checkbox", { name: "勾选纯批注" }).check();
     await page.getByRole("button", { name: /^合并为同一理由/ }).click();
     await page.getByRole("textbox", { name: "共用理由" }).fill("把要说的事提前。");
-    await page.getByRole("textbox", { name: "给 AI 留言" }).fill("请顺便检查段落顺序。");
-    await page.getByRole("button", { name: "提交给原会话", exact: true }).click();
-    await page.getByText("已保存至 outbox，T3 通知已进入队列", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("textbox", { name: "给 AI 留言" }).count(), 0);
+    const submit = page.getByRole("button", { name: "提交给 AI (2)", exact: true });
+    assert.equal(await submit.count(), 1);
+    assert.equal(await page.locator(".panel-footer button").count(), 1);
+    await submit.click();
+    await page.getByText("已提交，AI 正在排队处理", { exact: true }).waitFor();
     const event = events.find(({ type }) => type === "human_submitted");
     assert.equal(event.waitId, "wait-verify");
     assert.equal(event.submission.groups[0].group.reason, "把要说的事提前。");
     assert.equal(event.submission.groups[0].changes.length, 1);
     assert.equal(event.submission.groups[0].comments.length, 1);
-    assert.equal(event.note, "请顺便检查段落顺序。");
+    assert.equal(event.note, undefined);
     assert.equal(await readFile(filePath, "utf8"), raw);
     const state = await get(route);
     assert.equal(state.review.activeItems.length, 2);
@@ -127,7 +135,7 @@ async function verifyBridge() {
     assert.deepEqual(outbox.submission, event.submission);
     const t3 = JSON.parse(await readFile(running.mock.log, "utf8"));
     assert.deepEqual(t3.args, ["thread", "send", "--json", "mcp:launch:verify-test", "-"]);
-    assert.ok(t3.message.includes(outboxPath) && t3.message.includes(event.note));
+    assert.ok(t3.message.includes(outboxPath));
 
     const stamp = new Date().toISOString();
     const group = { id: "A", label: "A", color: "orange", author: "ai", title: "提早说结论", reason: "先说重点", createdAt: stamp };
@@ -142,11 +150,12 @@ async function verifyBridge() {
     ] });
     await page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
     assert.equal(await page.locator(".article .revision-badge").count(), 2);
-    await verifyViewLabels(page);
-    await page.getByLabel("正文视图").selectOption("clean");
+    await verifyToolbarLabels(page);
+    await page.getByRole("button", { name: "纯净预览", pressed: false }).click();
     assert.match(await page.locator(".article").innerText(), /先讲结论。随后举例。/u);
     assert.equal(await page.locator(".article .revision").count(), 0);
-    await page.getByLabel("正文视图").selectOption("review");
+    await page.getByRole("button", { name: "纯净预览", pressed: true }).click();
+    assert.equal(await page.locator(".article .revision-badge").count(), 2);
     await page.getByLabel("版本历史").selectOption("v1");
     await page.getByText("v1 只读", { exact: true }).waitFor();
     await page.getByLabel("版本历史").selectOption("");
@@ -209,9 +218,9 @@ async function verifyBridge() {
     await page.getByText(/AI 建议与当前文档版本不一致/u).waitFor();
     assert.deepEqual((await get(route)).review.processedRequestIds, ["electron-inbox"]);
     assert.ok((await stat(join(inbox, "electron-conflict.json"))).isFile());
-    await page.getByRole("button", { name: "已绑定 T3", exact: true }).click();
+    await connected.click();
     await page.getByRole("button", { name: "解除绑定", exact: true }).click();
-    await page.getByRole("button", { name: "绑定 T3", exact: true }).waitFor();
+    await page.getByRole("button", { name: "离线", exact: true }).waitFor();
     console.log("离线打开、桥接、混合修订、合并、回传、历史和逐条采纳／拒绝均通过。");
     console.log("只读状态、outbox、T3 绑定与队列回执、inbox 实时更新与版本冲突提示均通过。");
   } finally {
@@ -229,21 +238,27 @@ async function verifyArticleFits(page) {
   assert.equal(visible, true, "整篇演示原文应显示到最后一段");
 }
 
-async function verifyViewLabels(page) {
-  const select = page.getByLabel("正文视图");
-  for (const value of ["review", "clean"]) {
-    await select.selectOption(value);
-    const { label, available, width } = await select.evaluate((control) => {
-      const style = getComputedStyle(control);
-      const canvas = document.createElement("canvas").getContext("2d");
-      canvas.font = `${style.fontSize} ${style.fontFamily}`;
-      const label = control.selectedOptions[0].text;
-      const available = control.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-      return { label, available, width: canvas.measureText(label).width };
-    });
-    assert.ok(available >= width + 6, `${label}需要保留至少 6 像素的文字余量`);
-  }
-  await select.selectOption("review");
+async function verifyToolbarLabels(page) {
+  const clipped = await page.locator(".toolbar").evaluate((toolbar) => {
+    const bounds = toolbar.getBoundingClientRect();
+    const range = document.createRange();
+    return [...toolbar.querySelectorAll("button")].filter((button) => {
+      range.selectNodeContents(button);
+      const text = range.getBoundingClientRect();
+      const control = button.getBoundingClientRect();
+      return text.left < control.left || text.right > control.right || control.right > bounds.right;
+    }).map((button) => button.textContent.trim());
+  });
+  assert.deepEqual(clipped, [], "顶栏按钮应完整显示");
+  const versionFits = await page.getByLabel("版本历史").evaluate((select) => {
+    const style = getComputedStyle(select);
+    const canvas = document.createElement("canvas").getContext("2d");
+    canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const width = canvas.measureText(select.selectedOptions[0].text).width;
+    const available = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return width <= available;
+  });
+  assert.equal(versionFits, true, "顶栏当前版本名应完整显示");
 }
 
 async function screenshots() {
@@ -259,7 +274,7 @@ async function screenshots() {
     assert.equal(await ai.page.locator(".article .revision-widget.hot[data-target=A]").count(), 2);
     assert.equal(await ai.page.locator(".article .revision.hot[data-target=B]").count(), 0);
     assert.ok(await ai.page.locator(".revision-outlines > span").count() >= 2);
-    await verifyViewLabels(ai.page);
+    await verifyToolbarLabels(ai.page);
     await verifyArticleFits(ai.page);
     await ai.page.screenshot({ path: join(screenshotDir, "01-AI建议与方案A联动态.png") });
   } finally { await close(ai); }
@@ -269,7 +284,7 @@ async function screenshots() {
     await human.page.getByRole("textbox", { name: "共用理由" }).waitFor();
     assert.equal(await human.page.locator(".article .revision.commented").count(), 1);
     assert.equal(await human.page.locator(".article .revision.added").count(), 1);
-    await verifyViewLabels(human.page);
+    await verifyToolbarLabels(human.page);
     await verifyArticleFits(human.page);
     await human.page.screenshot({ path: join(screenshotDir, "02-人类混合修订与合并理由态.png") });
   } finally { await close(human); }

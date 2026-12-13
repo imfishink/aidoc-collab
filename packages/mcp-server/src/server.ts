@@ -22,8 +22,8 @@ import {
   watchSubmission,
 } from "./bridge-client.js";
 import { findSubmission, queueSuggestions } from "./file-channel.js";
-import { parseReview, pushLocalSuggestions, readLocalReview, resolveMarkdownPath } from "./local-review.js";
-import { getReviewInput, getSubmissionInput, openReviewInput, pushAiInput, startReviewInput } from "./schema.js";
+import { parseReview, readLocalReview, resolveMarkdownPath } from "./local-review.js";
+import { getReviewInput, getSubmissionInput, startReviewInput } from "./schema.js";
 
 function result(message: string, data: Record<string, unknown>): CallToolResult {
   const structuredContent = { ...data, message };
@@ -77,14 +77,14 @@ async function readBridgeReview(filePath: string, signal: AbortSignal) {
   }
 }
 
-type ReviewInput = z.output<typeof startReviewInput> & { timeoutMs?: number; heartbeatMs?: number };
+type ReviewInput = z.output<typeof startReviewInput>;
 type ReviewContext = Parameters<ToolCallback<typeof startReviewInput>>[1];
 
-async function openReview(input: ReviewInput, extra: ReviewContext, legacy = false) {
+async function startReview(input: ReviewInput, extra: ReviewContext) {
   const filePath = await resolveMarkdownPath(input.filePath);
-  const hasSuggestions = input.groups !== undefined || input.items !== undefined || (legacy && input.summary !== undefined);
-  const requestId = input.requestId ?? (!legacy || hasSuggestions ? randomUUID() : undefined);
-  if (requestId !== undefined) getInboxRequestPath(filePath, requestId);
+  const hasSuggestions = input.groups !== undefined || input.items !== undefined;
+  const requestId = input.requestId ?? randomUUID();
+  getInboxRequestPath(filePath, requestId);
 
   const progressToken = extra._meta?.progressToken;
   let progress = 0;
@@ -102,7 +102,7 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
   try {
     let delivery: Awaited<ReturnType<typeof queueSuggestions>> | undefined;
     let bridge = hasSuggestions ? await findLiveBridge(signal) : await connectDesktop(signal);
-    if (hasSuggestions && requestId !== undefined) {
+    if (hasSuggestions) {
       // MCP 参数来自 JSON，Zod 校验后的可选字段有值或不存在。
       const suggestions = {
         filePath, requestId, groups: input.groups ?? [], items: input.items ?? [],
@@ -128,7 +128,7 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
     const { inboxPath } = delivery ?? {};
     let t3Bound: BridgeOpenSessionResponse["t3Bound"] = null;
     const requestData = {
-      ...(requestId === undefined ? {} : { requestId }),
+      requestId,
       ...(hasSuggestions ? { queued: inboxPath !== undefined } : {}),
       ...(inboxPath === undefined ? {} : { inboxPath }),
     };
@@ -151,8 +151,7 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
       throw new Error("无法连接 AI 协作文档桌面端。请手动启动桌面应用后重试，或配置 AIDOC_DESKTOP_LAUNCH_CMD 指定启动命令。也可调用 get_review_state 查看本地审阅状态。");
     }
 
-    // 旧入口继续返回 waitId。新入口只在明确等待人工提交时创建 WebSocket。
-    const waitId = legacy || input.waitForUser ? randomUUID() : undefined;
+    const waitId = input.waitForUser ? randomUUID() : undefined;
     const session = waitId === undefined ? undefined : watchSubmission(bridge, filePath, waitId, signal);
     try {
       try {
@@ -174,10 +173,10 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
           t3Bound = opened.t3Bound ?? null;
           return opened;
         });
-      if (!input.waitForUser || !session) {
+      if (!session) {
         const review = parseReview((await opening).review, "桌面桥接");
         return result("已在桌面端打开审阅文档。", {
-          filePath, ...(waitId === undefined ? {} : { waitId }), ...requestData,
+          filePath, ...requestData,
           ...reviewIds(review), t3Bound, status: "opened", source: "bridge", review,
         });
       }
@@ -213,18 +212,12 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
 export function createServer() {
   const server = new McpServer({ name: "aidoc-collab", version: "0.1.0" });
 
-  server.registerTool("open_review_session", {
-    title: "打开文档审阅",
-    description: "在桌面端打开 Markdown 文档。可先推送建议，默认等待用户提交并返回修订、批注和理由。",
-    inputSchema: openReviewInput,
-  }, (input, extra) => openReview(input, extra, true));
-
   server.registerTool("start_review", {
     title: "发起文档审阅",
     description: "可推送建议后打开桌面审阅，默认立即返回。桌面端离线时将建议投递到收件箱。",
     inputSchema: startReviewInput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  }, openReview);
+  }, startReview);
 
   server.registerTool("get_review_state", {
     title: "读取文档审阅状态",
@@ -254,32 +247,6 @@ export function createServer() {
     return result(submissionMessage(record.submission, record.note), {
       ...record, filePath, source, status: "submitted",
     });
-  });
-
-  server.registerTool("push_ai_suggestions", {
-    title: "推送 AI 修订建议",
-    description: "保存分组理由和修订项，创建一个审阅版本。桌面端在线时同步刷新界面。",
-    inputSchema: pushAiInput,
-  }, async (input, { signal }) => {
-    // MCP 参数通过 JSON 传递，Zod 校验过的可选字段要么有值，要么不存在。
-    const request = { ...input, filePath: await resolveMarkdownPath(input.filePath) } as BridgePushAiRequest;
-    const { filePath } = request;
-    const bridge = await findLiveBridge(signal);
-    if (bridge) {
-      try {
-        const { review } = await requestBridge<BridgePushAiResponse>(bridge, BRIDGE_ROUTES.pushAi, signal, request);
-        const { currentVersionId: versionId } = parseReview(review, "桌面桥接");
-        return result(`已向桌面端推送建议并创建 ${versionId}。`, { filePath, source: "bridge", versionId });
-      } catch (error) {
-        if (!(error instanceof BridgeUnavailableError)) throw error;
-        // 请求可能已经写入快照，只有连接被拒绝时才可安全改走本地写入。
-        if (!error.connectionRefused) {
-          throw new Error("桌面桥接中断，暂时无法确认建议是否已保存。请调用 get_review_state 核对当前版本后再决定是否重试。");
-        }
-      }
-    }
-    const { currentVersionId: versionId } = await pushLocalSuggestions(request, signal);
-    return result(`已将建议保存到本地审阅伴生文件，版本为 ${versionId}。`, { filePath, source: "sidecar", versionId });
   });
 
   return server;

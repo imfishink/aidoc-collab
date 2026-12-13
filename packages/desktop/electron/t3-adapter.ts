@@ -130,10 +130,10 @@ function submissionMessage(record: ReviewSubmissionRecord, outboxPath: string) {
     comments: total.comments + group.comments.length,
   }), { changes: ungrouped.changes.length, comments: ungrouped.comments.length });
   return [
-    "用户已提交文档审阅，请读取 outbox 文件继续下一轮。",
+    "用户已提交文档审阅，请读取提交文件继续下一轮。",
     "文档：" + record.documentPath,
     "submissionId：" + record.submissionId,
-    "outbox：" + outboxPath,
+    "提交文件：" + outboxPath,
     `本次有 ${changes} 条改动、${comments} 条批注、${groups.length} 个分组。`,
     "用户留言：" + (record.note?.trim() || "无"),
   ].join("\n");

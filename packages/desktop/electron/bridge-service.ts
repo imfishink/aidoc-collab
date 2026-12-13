@@ -14,6 +14,7 @@ import { RequestError, writeDiscovery, errno } from "./store.js";
 
 interface BridgeHandlers {
   open(request: BridgeOpenSessionRequest): Promise<BridgeOpenSessionResponse>;
+  closeWait(waitId: string): Promise<void>;
   push(request: BridgePushAiRequest): Promise<BridgePushAiResponse>;
   state(filePath: string): Promise<BridgeStateResponse>;
   submit(request: BridgeSubmitHumanRequest): Promise<BridgeSubmitHumanResponse>;
@@ -90,11 +91,14 @@ export async function startBridge(handlers: BridgeHandlers) {
   });
 
   server.on("upgrade", (request, socket, head) => {
-    if (request.url !== BRIDGE_ROUTES.websocket || !authorized(request)) {
+    const [path, query] = request.url?.split("?", 2) ?? [];
+    if (path !== BRIDGE_ROUTES.websocket || !authorized(request)) {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       return;
     }
     clients.handleUpgrade(request, socket, head, (client) => {
+      const waitId = new URLSearchParams(query).get("waitId");
+      if (waitId) client.once("close", () => { void handlers.closeWait(waitId).catch(console.error); });
       client.on("error", () => client.terminate());
       client.on("message", (payload) => {
         try {

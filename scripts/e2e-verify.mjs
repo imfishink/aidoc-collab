@@ -117,20 +117,11 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
         items: [edit("a1", "A", lead, "先讲结论。"), edit("a2", "A", closing, "随后举一个例子。"),
           edit("b1", "B", aside, "你会怎么判断？")],
       };
-      const pushed = await call(client, "push_ai_suggestions", first);
-      assert.equal(pushed.source, "bridge");
-      assert.equal(pushed.versionId, "v2");
-      const initial = await readJson(sidecar);
-      assert.deepEqual(initial.versions.map(({ id }) => id), ["v1", "v2"]);
-      assert.deepEqual(initial.versions[1].groups, first.groups);
-      assert.deepEqual(initial.versions[1].items, first.items);
-      assert.equal(await readFile(filePath, "utf8"), markdown);
-
       const progress = [];
       const heartbeat = Promise.withResolvers();
       let waiting = true;
-      const opening = call(client, "open_review_session", {
-        filePath, title: "MCP 全链路审阅", waitForUser: true, timeoutMs: 25_000, heartbeatMs: 100,
+      const opening = call(client, "start_review", {
+        ...first, title: "MCP 全链路审阅", waitForUser: true, timeoutMs: 25_000, heartbeatMs: 100,
       }, { timeout: 30_000, onprogress: (entry) => {
         progress.push(entry);
         if (progress.length === 2) heartbeat.resolve();
@@ -138,7 +129,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       // 页面断言失败时也接住可能随后返回的 RPC 错误。
       void opening.catch(() => {});
       await page.getByRole("button", { name: "MCP 全链路审阅", exact: true }).waitFor();
-      await page.getByText("AI 会话已连接", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "已连 AI", exact: true }).waitFor();
       await page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
       assert.equal(await page.locator(".article .revision-badge").filter({ hasText: /^A$/u }).count(), 2);
       assert.equal(await page.locator(".article .revision-badge").filter({ hasText: /^B$/u }).count(), 1);
@@ -146,6 +137,12 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.deepEqual(progress.slice(0, 2).map(({ progress }) => progress), [1, 2]);
       assert.match(progress[0].message, /等待人工审阅提交/u);
       assert.ok(waiting, "收到心跳时 MCP 调用仍应等待提交");
+
+      const initial = await readJson(sidecar);
+      assert.deepEqual(initial.versions.map(({ id }) => id), ["v1", "v2"]);
+      assert.deepEqual(initial.versions[1].groups, first.groups);
+      assert.deepEqual(initial.versions[1].items, first.items);
+      assert.equal(await readFile(filePath, "utf8"), markdown);
 
       await page.getByRole("button", { name: "人工修订", exact: true }).click();
       const originalLead = lead.slice(0, -1);
@@ -162,7 +159,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       const reason = "先把结论说清楚，再邀请读者判断。";
       await page.getByRole("textbox", { name: "共用理由" }).fill(reason);
       assert.ok(waiting, "未点击提交前 MCP 调用应继续等待");
-      await page.getByRole("button", { name: "提交给原会话", exact: true }).click();
+      await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).click();
       const answer = await Promise.race([opening,
         delay(2_000, null, { ref: false }).then(() => assert.fail("点击提交后 2 秒内 MCP 尚未解除等待")),
       ]);
@@ -185,16 +182,18 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(comments[0].groupId, group.id);
       assert.equal(comments[0].anchor.exact, aside);
       assert.equal(comments[0].proposedText, "");
-      await page.getByText("已保存至 outbox，并提交给原 AI 会话", { exact: true }).waitFor();
+      await page.getByText("已提交给 AI", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "离线", exact: true }).waitFor();
       assert.equal(await readFile(filePath, "utf8"), markdown);
 
       const feedback = { status: "accepted", message: "已采纳开场改字，并按批注保留判断空间。",
         refItemIds: [changes[0].id, comments[0].id] };
-      const second = await call(client, "push_ai_suggestions", {
+      const second = await call(client, "start_review", {
         filePath, summary: "按人工反馈定稿",
         groups: [{ ...reasonGroup("C", "emerald", "采纳人工修改", reason), humanFeedback: feedback }],
         items: [edit("c1", "C", originalLead, edited), edit("c2", "C", aside, "你会怎么判断？")],
       });
+      assert.equal(second.status, "opened");
       assert.equal(second.source, "bridge");
       assert.equal(second.versionId, "v3");
       await page.getByText(feedback.message, { exact: true }).waitFor();
@@ -202,7 +201,9 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       await page.getByText("已采纳修订", { exact: true }).waitFor();
       const finalMarkdown = markdown.replace(originalLead, edited).replace(aside, "你会怎么判断？");
       assert.equal(await readFile(filePath, "utf8"), finalMarkdown);
-      await page.getByLabel("正文视图").selectOption("clean");
+      const preview = page.getByRole("button", { name: "纯净预览", pressed: false });
+      await preview.click();
+      await page.getByRole("button", { name: "纯净预览", pressed: true }).waitFor();
       assert.equal(await page.locator(".article .revision, .article .revision-badge").count(), 0);
 
       const persisted = await readJson(sidecar);
@@ -221,6 +222,12 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       const state = await call(client, "get_review_state", { filePath });
       assert.equal(state.source, "bridge");
       assert.deepEqual(state.review, persisted);
+
+      const timed = call(client, "start_review", { filePath, waitForUser: true, timeoutMs: 1_000 });
+      void timed.catch(() => {});
+      await page.getByRole("button", { name: "已连 AI", exact: true }).waitFor();
+      assert.equal((await timed).status, "timeout");
+      await page.getByRole("button", { name: "离线", exact: true }).waitFor();
     });
   });
 });
@@ -296,16 +303,17 @@ test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 5
       await page.getByRole("button", { name: "仅批注" }).click();
       await page.locator(".article .revision.commented").waitFor();
       const note = "请在下一轮保留这个问题。";
-      await page.getByRole("textbox", { name: "给 AI 留言" }).fill(note);
-      await page.getByRole("button", { name: "提交到 outbox", exact: true }).click();
-      await page.getByText("已保存至 outbox（未绑定 T3）", { exact: true }).waitFor();
+      await page.getByRole("textbox", { name: "填写纯批注理由" }).fill(note);
+      await page.getByRole("button", { name: "提交给 AI (1)", exact: true }).click();
+      await page.getByText("已保存修订（未连 AI）", { exact: true }).waitFor();
       const saved = await readJson(sidecar);
       const [record] = saved.submissions;
       assert.equal(saved.submissions.length, 1);
       assert.equal(saved.latestSubmissionId, record.submissionId);
       assert.equal(record.baseVersionId, "v3");
       assert.equal(record.baseMarkdownHash, hashMarkdown(markdown));
-      assert.equal(record.note, note);
+      assert.equal(record.note, undefined);
+      assert.equal(record.submission.ungrouped.comments[0].note, note);
       assert.equal(record.submission.ungrouped.comments[0].anchor.exact, aside);
       outboxPath = getOutboxSubmissionPath(filePath, record.submissionId);
       assert.deepEqual(await readJson(outboxPath), { schemaVersion: 1, ...record });
@@ -380,8 +388,8 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
       const start = (options = {}) => call(client, "start_review", { filePath, ...options });
       const unbound = await start({ t3ThreadId: "  ", t3ThreadTitle: "仅有标题" });
       assert.equal(unbound.t3Bound, false);
-      const bindButton = page.getByRole("button", { name: "绑定 T3", exact: true });
-      const boundButton = page.getByRole("button", { name: "已绑定 T3", exact: true });
+      const bindButton = page.getByRole("button", { name: "离线", exact: true });
+      const boundButton = page.getByRole("button", { name: "已连 AI", exact: true });
       await bindButton.waitFor();
 
       const { port } = await readJson(discovery);
@@ -435,9 +443,8 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
 
       await boundButton.click();
       const threadField = page.getByLabel("T3 threadId");
-      const titleField = page.getByLabel("备注标题（选填）");
       assert.equal(await threadField.inputValue(), threadId);
-      assert.equal(await titleField.inputValue(), threadTitle);
+      assert.equal(await page.getByRole("dialog").getByRole("textbox").count(), 1);
       await page.getByRole("checkbox", { name: "提交时自动通知该 T3 会话" }).uncheck();
       await page.getByRole("button", { name: "保存", exact: true }).click();
       await bindButton.waitFor();
@@ -450,14 +457,15 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
       await page.getByRole("button", { name: "人工修订", exact: true }).click();
       await selectText(page, aside);
       await page.getByRole("button", { name: "仅批注" }).click();
-      await page.getByRole("textbox", { name: "给 AI 留言" }).fill(note);
-      await page.getByRole("button", { name: "提交给原会话", exact: true }).click();
-      await page.getByText("已保存至 outbox，T3 通知已进入队列", { exact: true }).waitFor();
-      const { submissionId } = await call(client, "get_submission", { filePath });
+      await page.getByRole("textbox", { name: "填写纯批注理由" }).fill(note);
+      await page.getByRole("button", { name: "提交给 AI (1)", exact: true }).click();
+      await page.getByText("已提交，AI 正在排队处理", { exact: true }).waitFor();
+      const { submissionId, submission } = await call(client, "get_submission", { filePath });
+      assert.equal(submission.ungrouped.comments[0].note, note);
       const outbox = getOutboxSubmissionPath(filePath, submissionId);
       const { args, message } = await readJson(mockT3.log);
       assert.deepEqual(args, ["thread", "send", "--json", threadId, "-"]);
-      for (const part of [outbox, submissionId, note]) assert.ok(message.includes(part));
+      for (const part of [outbox, submissionId]) assert.ok(message.includes(part));
 
       await boundButton.click();
       await page.getByRole("button", { name: "解除绑定", exact: true }).click();
@@ -474,7 +482,7 @@ test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout
   await assert.rejects(stat(discovery), { code: "ENOENT" });
   try {
     await withClient(setup, async (client) => {
-      const opened = await call(client, "open_review_session", { filePath, waitForUser: false }, { timeout: 20_000 });
+      const opened = await call(client, "start_review", { filePath }, { timeout: 20_000 });
       assert.equal(opened.status, "opened");
       assert.equal(opened.source, "bridge");
       assert.equal(opened.review.documentPath, filePath);
