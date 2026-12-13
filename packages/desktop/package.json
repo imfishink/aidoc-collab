@@ -1,0 +1,39 @@
+{
+  "name": "@aidoc-collab/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "build": "vite build && tsc -p tsconfig.electron.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.electron.json --noEmit",
+    "test": "node scripts/verify.mjs",
+    "start": "node scripts/start.mjs",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@aidoc-collab/shared": "file:../shared",
+    "@tiptap/core": "^3.20.0",
+    "@tiptap/markdown": "^3.20.0",
+    "@tiptap/pm": "^3.20.0",
+    "@tiptap/react": "^3.20.0",
+    "@tiptap/starter-kit": "^3.20.0",
+    "ajv": "^8.17.1",
+    "diff": "^8.0.2",
+    "lucide-react": "^0.575.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "ws": "^8.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^5.1.0",
+    "electron": "^40.8.0",
+    "playwright-core": "^1.58.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

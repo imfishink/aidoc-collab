@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI 协作文档审阅伴生文件",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "documentPath", "currentVersionId", "updatedAt", "versions", "activeGroups", "activeItems"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "documentPath": { "type": "string", "minLength": 1 },
+    "currentVersionId": { "$ref": "#/$defs/versionId" },
+    "updatedAt": { "type": "string" },
+    "versions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/versionSnapshot" } },
+    "activeGroups": { "type": "array", "items": { "$ref": "#/$defs/reasonGroup" } },
+    "activeItems": { "type": "array", "items": { "$ref": "#/$defs/revisionItem" } }
+  },
+  "$defs": {
+    "authorRole": { "enum": ["human", "ai"] },
+    "versionId": { "type": "string", "pattern": "^v[1-9][0-9]*$" },
+    "quoteAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exact", "prefix", "suffix"],
+      "properties": {
+        "exact": { "type": "string" },
+        "prefix": { "type": "string" },
+        "suffix": { "type": "string" },
+        "blockIndex": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "humanFeedback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "message"],
+      "properties": {
+        "status": { "enum": ["accepted", "modified", "rejected"] },
+        "message": { "type": "string" },
+        "refItemIds": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "reasonGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "color", "author", "title", "reason", "createdAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "color": { "enum": ["orange", "cyan", "violet", "amber", "emerald"] },
+        "author": { "$ref": "#/$defs/authorRole" },
+        "title": { "type": "string" },
+        "reason": { "type": "string" },
+        "humanFeedback": { "$ref": "#/$defs/humanFeedback" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "revisionItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "author", "kind", "anchor", "originalText", "proposedText", "status", "createdAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "groupId": { "type": "string" },
+        "author": { "$ref": "#/$defs/authorRole" },
+        "kind": { "enum": ["edit", "delete", "insert", "comment"] },
+        "anchor": { "$ref": "#/$defs/quoteAnchor" },
+        "originalText": { "type": "string" },
+        "proposedText": { "type": "string" },
+        "note": { "type": "string" },
+        "status": { "enum": ["pending", "accepted", "rejected"] },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "versionSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "author", "createdAt", "markdown", "summary", "groups", "items"],
+      "properties": {
+        "id": { "$ref": "#/$defs/versionId" },
+        "label": { "type": "string" },
+        "author": { "$ref": "#/$defs/authorRole" },
+        "createdAt": { "type": "string" },
+        "markdown": { "type": "string" },
+        "summary": { "type": "string" },
+        "groups": { "type": "array", "items": { "$ref": "#/$defs/reasonGroup" } },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/revisionItem" } }
+      }
+    }
+  }
+}

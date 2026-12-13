@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dist-electron/
+out/
+release/
+.DS_Store
+*.tsbuildinfo
+test-results/
+playwright-report/
+.aidoc-test-*/
+.mcp-test-*/

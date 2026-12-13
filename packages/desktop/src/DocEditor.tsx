@@ -1,0 +1,305 @@
+import { Extension } from "@tiptap/core";
+import type { Editor } from "@tiptap/core";
+import { Markdown } from "@tiptap/markdown";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import { EditorContent, useEditor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import { MessageSquarePlus } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { GROUP_COLOR_PALETTE } from "@aidoc-collab/shared";
+import type { ReasonGroup, RevisionItem } from "@aidoc-collab/shared";
+import { makeProjections, mapVisible, revisionRange, updateRaw } from "./revisions";
+import type { Range } from "./revisions";
+
+interface Props {
+  base: string;
+  markdown: string;
+  items: RevisionItem[];
+  groups: ReasonGroup[];
+  humanRanges: Map<string, Range> | undefined;
+  editable: boolean;
+  active: string | null;
+  onHover: (target: string | null) => void;
+  onFocusGroup: (target: string) => void;
+  onChange: (markdown: string) => void;
+  onComment: (range: Range) => void;
+}
+
+export function itemTarget(item: RevisionItem) {
+  return item.groupId ?? item.id;
+}
+
+const revisionKey = new PluginKey<DecorationSet>("aidoc-revisions");
+const Revisions = Extension.create({
+  name: "aidocRevisions",
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: revisionKey,
+      state: {
+        init: () => DecorationSet.empty,
+        apply(transaction, current) {
+          return transaction.getMeta(revisionKey) ?? current.map(transaction.mapping, transaction.doc);
+        },
+      },
+      props: { decorations: (state) => revisionKey.getState(state) },
+    })];
+  },
+});
+
+function viewMap(doc: ProseMirrorNode, markdown: string) {
+  const pieces: { from: number; to: number; pos: number }[] = [];
+  let visible = "";
+  doc.descendants((node, pos) => {
+    if (node.isTextblock && visible) visible += "\n";
+    if (node.isText || node.type.name === "hardBreak") {
+      const text = node.text ?? "\n";
+      pieces.push({ from: visible.length, to: visible.length + text.length, pos });
+      visible += text;
+    }
+  });
+  const map = mapVisible(markdown, visible);
+  return {
+    spans({ start, end }: Range) {
+      const from = map.fromMarkdown(start, 1);
+      const to = map.fromMarkdown(end, -1);
+      if (from >= to) return [];
+      return pieces.flatMap((piece) => {
+        const left = Math.max(from, piece.from);
+        const right = Math.min(to, piece.to);
+        if (left >= right) return [];
+        return [{ from: piece.pos + left - piece.from, to: piece.pos + right - piece.from }];
+      }).reduce<{ from: number; to: number }[]>((spans, span) => {
+        const previous = spans.at(-1);
+        if (previous?.to === span.from) previous.to = span.to;
+        else spans.push(span);
+        return spans;
+      }, []);
+    },
+    point(offset: number, direction: -1 | 1) {
+      const position = map.fromMarkdown(offset, direction);
+      const piece = direction < 0 ? pieces.findLast(({ from }) => from < position) : pieces.find(({ to }) => to > position);
+      if (!piece) {
+        const last = pieces.at(-1);
+        if (direction < 0) return pieces[0]?.pos ?? 1;
+        return last ? last.pos + last.to - last.from : 1;
+      }
+      return piece.pos + Math.max(0, Math.min(position, piece.to) - piece.from);
+    },
+    source(from: number, to: number) {
+      const first = pieces.find((piece) => from < piece.pos + piece.to - piece.from);
+      const last = pieces.findLast((piece) => to > piece.pos);
+      if (!first || !last) return null;
+      const start = map.toMarkdown(first.from + Math.max(0, from - first.pos), 1);
+      const end = map.toMarkdown(last.from + Math.min(last.to - last.from, to - last.pos), -1);
+      return start < end ? { start, end } : null;
+    },
+  };
+}
+
+function decorations(editor: Editor, props: Props) {
+  const doc = editor.state.doc;
+  if (!props.items.length) return DecorationSet.empty;
+  const map = viewMap(doc, props.markdown);
+  const projections = makeProjections(props.base, props.markdown);
+  const list: Decoration[] = [];
+  for (const [index, item] of props.items.entries()) {
+    const range = revisionRange(props.base, item);
+    if (!range) continue;
+    const group = props.groups.find(({ id }) => id === item.groupId);
+    const color = group ? GROUP_COLOR_PALETTE[group.color] : "#9AA0AC";
+    const label = group?.label ?? String(index + 1);
+    const target = itemTarget(item);
+    const hot = props.active === target;
+    const inline = (span: Range, kind: string) => {
+      for (const { from, to } of map.spans(span)) {
+        list.push(Decoration.inline(from, to, {
+          class: "revision " + kind + (hot ? " hot" : ""),
+          style: "--reason-color:" + color,
+          "data-revision": item.id,
+          "data-target": target,
+        }));
+      }
+    };
+    const widget = (point: number, text: string, kind: string, badge: boolean, side: number) => {
+      const content = document.createElement("span");
+      content.className = "revision-widget" + (hot ? " hot" : "");
+      content.dataset.target = target;
+      content.dataset.revision = item.id;
+      content.style.setProperty("--reason-color", color);
+      if (text) {
+        const fragment = document.createElement("span");
+        fragment.className = "revision " + kind + (hot ? " hot" : "");
+        fragment.textContent = text;
+        content.append(fragment);
+      }
+      if (badge) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "revision-badge";
+        button.setAttribute("aria-label", "定位原因 " + label);
+        button.textContent = label;
+        content.append(button);
+      }
+      list.push(Decoration.widget(point, content, {
+        side,
+        key: item.id + ":" + kind + ":" + text + ":" + label + ":" + color,
+      }));
+    };
+
+    if (item.kind === "comment") {
+      const selected = props.humanRanges ? projections.working(range) : range;
+      inline(selected, "commented");
+      widget(map.point(selected.end, -1), "", "", true, 1);
+    } else if (props.humanRanges) {
+      const proposed = props.humanRanges.get(item.id);
+      if (!proposed) continue;
+      if (item.originalText) {
+        widget(map.point(proposed.start, 1), item.originalText, "removed", !item.proposedText, -1);
+      }
+      if (item.proposedText) {
+        inline(proposed, "added");
+        widget(map.point(proposed.end, -1), "", "", true, 1);
+      }
+    } else {
+      if (item.kind !== "insert") inline(range, "removed");
+      widget(map.point(range.end, -1), item.proposedText, "added", true, 1);
+    }
+  }
+  return DecorationSet.create(doc, list);
+}
+
+function drawOutlines(layer: HTMLDivElement, editor: HTMLElement) {
+  const origin = layer.getBoundingClientRect();
+  const lines: { id: string; color: string; top: number; bottom: number; left: number; right: number }[] = [];
+  for (const node of editor.querySelectorAll<HTMLElement>(".revision.hot")) {
+    const owner = node.closest<HTMLElement>("[data-revision]");
+    const id = owner?.dataset.revision;
+    const color = owner?.style.getPropertyValue("--reason-color");
+    if (!id || !color) continue;
+    for (const rect of node.getClientRects()) {
+      if (rect.width === 0 || rect.height === 0) continue;
+      const line = lines.find((candidate) => candidate.id === id && Math.abs(candidate.top - rect.top) < 2
+        && rect.left <= candidate.right + 4 && rect.right >= candidate.left - 4);
+      if (line) {
+        line.left = Math.min(line.left, rect.left);
+        line.right = Math.max(line.right, rect.right);
+        line.bottom = Math.max(line.bottom, rect.bottom);
+      } else {
+        lines.push({ id, color, top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right });
+      }
+    }
+  }
+  const borders = document.createDocumentFragment();
+  for (const { color, top, bottom, left, right } of lines) {
+    const outline = document.createElement("span");
+    Object.assign(outline.style, {
+      top: top - origin.top + "px",
+      left: left - origin.left + "px",
+      width: right - left + "px",
+      height: bottom - top + "px",
+      borderColor: color,
+    });
+    borders.append(outline);
+  }
+  layer.replaceChildren(borders);
+}
+
+export function DocEditor(props: Props) {
+  const live = useRef(props);
+  live.current = props;
+  const raw = useRef(props.markdown);
+  const outlines = useRef<HTMLDivElement>(null);
+  const canonical = useRef("");
+  const [selection, setSelection] = useState<(Range & { left: number; top: number }) | null>(null);
+  const editor = useEditor({
+    extensions: [StarterKit.configure({ link: { openOnClick: false }, trailingNode: false }), Markdown, Revisions],
+    content: props.markdown,
+    contentType: "markdown",
+    editable: props.editable,
+    editorProps: { attributes: { "aria-label": "Markdown 正文", spellcheck: "false", class: "article" } },
+    onUpdate({ editor }) {
+      if (!live.current.editable) return;
+      const nextCanonical = editor.getMarkdown();
+      const nextRaw = updateRaw(raw.current, canonical.current, nextCanonical);
+      raw.current = nextRaw;
+      canonical.current = nextCanonical;
+      live.current.onChange(nextRaw);
+    },
+    onSelectionUpdate({ editor }) {
+      const { from, to, empty } = editor.state.selection;
+      if (empty || !live.current.editable) {
+        setSelection(null);
+        return;
+      }
+      const range = viewMap(editor.state.doc, raw.current).source(from, to);
+      const coordinates = editor.view.coordsAtPos(from);
+      setSelection(range ? { ...range, left: Math.min(coordinates.left, window.innerWidth - 122), top: Math.max(coordinates.top - 39, 89) } : null);
+    },
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!editor) return;
+    if (raw.current !== props.markdown) {
+      editor.commands.setContent(props.markdown, { contentType: "markdown", emitUpdate: false });
+      raw.current = props.markdown;
+      setSelection(null);
+    }
+    canonical.current = editor.getMarkdown();
+    editor.setEditable(props.editable, false);
+  }, [editor, props.markdown, props.editable]);
+
+  useLayoutEffect(() => {
+    if (!editor) return;
+    editor.view.dispatch(editor.state.tr.setMeta(revisionKey, decorations(editor, props)).setMeta("addToHistory", false));
+    for (const widget of editor.view.dom.querySelectorAll<HTMLElement>(".revision-widget")) {
+      const hot = props.active === widget.dataset.target;
+      widget.classList.toggle("hot", hot);
+      widget.querySelector(".revision")?.classList.toggle("hot", hot);
+    }
+    const layer = outlines.current;
+    if (layer) drawOutlines(layer, editor.view.dom);
+  }, [editor, props]);
+
+  useLayoutEffect(() => {
+    const layer = outlines.current;
+    if (!editor || !layer) return;
+    const observer = new ResizeObserver(() => drawOutlines(layer, editor.view.dom));
+    observer.observe(editor.view.dom);
+    return () => observer.disconnect();
+  }, [editor]);
+
+  return <div className="editor-shell"
+    onScroll={() => setSelection(null)}
+    onMouseOver={(event) => {
+      if (!(event.target instanceof HTMLElement)) return;
+      const badge = event.target.closest<HTMLElement>(".revision-badge");
+      if (badge) props.onHover(badge.parentElement?.dataset.target ?? null);
+    }}
+    onMouseOut={(event) => {
+      if (event.target instanceof HTMLElement && event.target.closest(".revision-badge")) props.onHover(null);
+    }}
+    onMouseDown={(event) => {
+      if (event.target instanceof HTMLElement && event.target.closest(".revision-badge")) event.preventDefault();
+    }}
+    onClick={(event) => {
+      if (!(event.target instanceof HTMLElement)) return;
+      const badge = event.target.closest<HTMLElement>(".revision-badge");
+      const target = badge?.parentElement?.dataset.target;
+      if (target) props.onFocusGroup(target);
+    }}>
+    <EditorContent editor={editor} />
+    <div className="revision-outlines" ref={outlines} aria-hidden="true" />
+    {selection && props.editable && <button type="button" className="selection-comment"
+      style={{ left: selection.left, top: selection.top }}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => {
+        props.onComment(makeProjections(props.base, raw.current).base(selection));
+        setSelection(null);
+        editor?.commands.blur();
+      }}>
+      <MessageSquarePlus size={15} /> 仅批注
+    </button>}
+  </div>;
+}

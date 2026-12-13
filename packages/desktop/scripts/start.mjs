@@ -1,0 +1,17 @@
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import electron from "electron";
+
+const env = { ...process.env };
+delete env.ELECTRON_RUN_AS_NODE;
+const desktop = fileURLToPath(new URL("../", import.meta.url));
+const child = spawn(electron, [desktop, ...process.argv.slice(2)], { env, stdio: "inherit" });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, () => child.kill(signal));
+}
+child.once("exit", (code) => { process.exitCode = code ?? 1; });
+child.once("error", (error) => {
+  console.error("AI 协作文档启动失败", error);
+  process.exitCode = 1;
+});

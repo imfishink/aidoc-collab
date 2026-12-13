@@ -1,0 +1,30 @@
+{
+  "name": "aidoc-collab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "workspaces": ["packages/shared", "packages/mcp-server", "packages/desktop"],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "pretypecheck": "npm run build --workspace @aidoc-collab/shared",
+    "typecheck": "npm run typecheck --workspaces",
+    "pretest": "npm run build",
+    "test": "npm test --workspaces",
+    "pretest:e2e": "npm run build",
+    "test:e2e": "node scripts/e2e-verify.mjs",
+    "start": "npm run start --workspace @aidoc-collab/desktop --"
+  },
+  "devDependencies": {
+    "@aidoc-collab/shared": "file:packages/shared",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@types/node": "^22.19.0",
+    "ajv": "^8.17.1",
+    "playwright-core": "^1.58.0",
+    "tsx": "^4.21.0",
+    "typescript": "~5.9.3"
+  }
+}
