@@ -126,6 +126,7 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
     }
 
     const { inboxPath } = delivery ?? {};
+    let t3Bound: BridgeOpenSessionResponse["t3Bound"] = null;
     const requestData = {
       ...(requestId === undefined ? {} : { requestId }),
       ...(hasSuggestions ? { queued: inboxPath !== undefined } : {}),
@@ -135,18 +136,18 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
       if (!delivery) return undefined;
       if (inboxPath !== undefined) {
         return result("建议已投递到收件箱。请在桌面端打开原稿审阅。", {
-          filePath, ...requestData, status: "queued", source: "inbox",
+          filePath, ...requestData, t3Bound, status: "queued", source: "inbox",
         });
       }
       return result("此请求的建议已入库。请在桌面端打开原稿审阅。", {
-        filePath, ...requestData, ...reviewIds(delivery.review), status: "applied", source: "sidecar",
+        filePath, ...requestData, t3Bound, ...reviewIds(delivery.review), status: "applied", source: "sidecar",
       });
     }
 
     if (!bridge) {
       const delivered = offlineDelivery();
       if (delivered) return delivered;
-      if (!input.waitForUser) return await draftResult(filePath, "offline", requestData);
+      if (!input.waitForUser) return await draftResult(filePath, "offline", { ...requestData, t3Bound });
       throw new Error("无法连接 AI 协作文档桌面端。请手动启动桌面应用后重试，或配置 AIDOC_DESKTOP_LAUNCH_CMD 指定启动命令。也可调用 get_review_state 查看本地审阅状态。");
     }
 
@@ -158,40 +159,46 @@ async function openReview(input: ReviewInput, extra: ReviewContext, legacy = fal
         await session?.ready;
       } catch {
         signal.throwIfAborted();
-        return offlineDelivery() ?? await draftResult(filePath, "disconnected", requestData);
+        return offlineDelivery() ?? await draftResult(filePath, "disconnected", { ...requestData, t3Bound });
       }
 
       const body: BridgeOpenSessionRequest = {
         filePath,
         ...(waitId === undefined ? {} : { waitId }),
         ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.t3ThreadId === undefined ? {} : { t3ThreadId: input.t3ThreadId }),
+        ...(input.t3ThreadTitle === undefined ? {} : { t3ThreadTitle: input.t3ThreadTitle }),
       };
-      const opening = requestBridge<BridgeOpenSessionResponse>(bridge, BRIDGE_ROUTES.openSession, signal, body);
+      const opening = requestBridge<BridgeOpenSessionResponse>(bridge, BRIDGE_ROUTES.openSession, signal, body)
+        .then((opened) => {
+          t3Bound = opened.t3Bound ?? null;
+          return opened;
+        });
       if (!input.waitForUser || !session) {
         const review = parseReview((await opening).review, "桌面桥接");
         return result("已在桌面端打开审阅文档。", {
           filePath, ...(waitId === undefined ? {} : { waitId }), ...requestData,
-          ...reviewIds(review), status: "opened", source: "bridge", review,
+          ...reviewIds(review), t3Bound, status: "opened", source: "bridge", review,
         });
       }
 
-      // 桌面端可能先发 WebSocket 事件，再返回 HTTP 打开响应。
+      // 兼容早于 HTTP 响应到达的提交。请求自动绑定时，先取得桌面端确认。
       const deadline = AbortSignal.timeout(input.timeoutMs ?? 1_800_000);
       const outcome = await Promise.race([
-        session.event,
+        ...(input.t3ThreadId?.trim() ? [] : [session.event]),
         opening.then(() => session.event),
         once(deadline, "abort", { signal }).then(() => "timeout" as const),
       ]);
-      if (outcome === "timeout") return await draftResult(filePath, "timeout", requestData);
-      if (!outcome) return offlineDelivery() ?? await draftResult(filePath, "disconnected", requestData);
+      if (outcome === "timeout") return await draftResult(filePath, "timeout", { ...requestData, t3Bound });
+      if (!outcome) return offlineDelivery() ?? await draftResult(filePath, "disconnected", { ...requestData, t3Bound });
 
       const { note, submission } = outcome;
       return result(submissionMessage(submission, note), {
-        filePath, ...requestData, waitId, status: "submitted", source: "bridge", submission, note: note ?? null,
+        filePath, ...requestData, t3Bound, waitId, status: "submitted", source: "bridge", submission, note: note ?? null,
       });
     } catch (error) {
       if (error instanceof BridgeUnavailableError) {
-        return offlineDelivery() ?? await draftResult(filePath, "disconnected", requestData);
+        return offlineDelivery() ?? await draftResult(filePath, "disconnected", { ...requestData, t3Bound });
       }
       throw error;
     } finally {

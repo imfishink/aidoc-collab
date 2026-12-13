@@ -39,12 +39,15 @@ export interface BridgeOpenSessionRequest {
   filePath: string;
   title?: string;
   waitId?: string;
+  t3ThreadId?: string;
+  t3ThreadTitle?: string;
 }
 
 export interface BridgeOpenSessionResponse {
   ok: true;
   filePath: string;
   waitId?: string;
+  t3Bound: boolean | null;
   review: ReviewDocumentFile;
 }
 

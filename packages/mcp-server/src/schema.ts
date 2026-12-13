@@ -42,6 +42,8 @@ const aiItems = z.array(revisionItem.extend({ author: z.literal("ai") }));
 const summary = z.string().optional();
 const reviewOptions = {
   title: z.string().optional(),
+  t3ThreadId: z.string().optional().describe("当前 T3 会话的 threadId，由受信任的本机桌面桥接绑定。"),
+  t3ThreadTitle: z.string().optional().describe("当前 T3 会话的标题，用于桌面端显示。"),
   requestId: z.string().min(1).optional(),
   groups: aiGroups.optional(),
   items: aiItems.optional(),

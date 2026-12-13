@@ -38,13 +38,24 @@ export function T3Binding({ api, filePath, onBindingChange }: Props) {
 
   useEffect(() => {
     let active = true;
+    let received = false;
+    const unsubscribe = api.onBindingChange(({ filePath: changedPath, binding }) => {
+      if (changedPath !== filePath) return;
+      received = true;
+      update(binding);
+      setError("");
+      setReady(true);
+    });
     void api.getBinding(filePath).then(({ binding, cliAvailable }) => {
       if (!active) return;
-      update(binding);
+      if (!received) update(binding);
       setAvailable(cliAvailable);
       setReady(true);
-    }).catch((error: unknown) => { if (active) showError(error); });
-    return () => { active = false; };
+    }).catch((error: unknown) => { if (active && !received) showError(error); });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [api, filePath]);
 
   function close() {
@@ -73,8 +84,7 @@ export function T3Binding({ api, filePath, onBindingChange }: Props) {
     setBusy(true);
     setError("");
     try {
-      const saved = await api.saveBinding(filePath, remove ? null : { threadId, threadTitle, enabled });
-      update(saved);
+      await api.saveBinding(filePath, remove ? null : { threadId, threadTitle, enabled });
       close();
     } catch (error) { showError(error); }
     finally { setBusy(false); }

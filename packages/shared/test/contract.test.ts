@@ -45,9 +45,11 @@ test("本机发现路径默认使用当前用户目录，并允许测试传入�
 test("打开及提交事件带回同一 waitId，审阅状态与摘要可以按 JSON 传输", () => {
   const filePath = "/文稿.md";
   const waitId = "wait-1";
-  const open = { filePath, waitId } satisfies BridgeOpenSessionRequest;
+  const open = { filePath, waitId, t3ThreadId: "mcp:launch:review", t3ThreadTitle: "审阅会话" } satisfies BridgeOpenSessionRequest;
   const review = createInitialReviewFile(filePath, "基准原文");
-  const openResponse = { ...open, ok: true, review } satisfies BridgeOpenSessionResponse;
+  const openResponse = { filePath, waitId, ok: true, review, t3Bound: true } satisfies BridgeOpenSessionResponse;
+  deepEqual(JSON.parse(JSON.stringify(open)), open);
+  deepEqual(JSON.parse(JSON.stringify(openResponse)), openResponse);
   const query = { filePath } satisfies BridgeStateQuery;
   const state = { review, ok: true } satisfies BridgeStateResponse;
   const request = { filePath, waitId, groups: [], items: [] } satisfies BridgeSubmitHumanRequest;

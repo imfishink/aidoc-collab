@@ -60,7 +60,8 @@ export async function startMockBridge(filePath: string, discoveryPath: string, h
         assert.equal(open.filePath, filePath);
         assert.equal(clients.clients.size > 0, open.waitId !== undefined, "仅带 waitId 的请求订阅 WebSocket");
         if (await hooks.onOpen?.(open, response, review)) return;
-        send(response, { ok: true, ...open, review });
+        const { waitId, t3ThreadId } = open;
+        send(response, { ok: true, filePath, waitId, review, t3Bound: Boolean(t3ThreadId?.trim()) });
         return;
       }
       if (request.method === "POST" && url.pathname === BRIDGE_ROUTES.pushAi) {

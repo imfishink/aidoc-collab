@@ -239,11 +239,14 @@ test("优先读取桥接已冻结的正式提交", { timeout: 5_000 }, async (t)
 test("start_review 默认先推后打开并立即返回，同一 requestId 重试不重复写入", { timeout: 5_000 }, async (t) => {
   const { filePath, discoveryPath, sidecarPath, startClient } = await fixture(t);
   const requestId = "start-online-1";
+  const binding = { t3ThreadId: "mcp:launch:start-review", t3ThreadTitle: "文档协作" };
   let opens = 0;
   const bridge = await startMockBridge(filePath, discoveryPath, {
     onOpen(request, _response, review) {
       opens++;
       assert.equal(request.waitId, undefined);
+      assert.equal(request.t3ThreadId, binding.t3ThreadId);
+      assert.equal(request.t3ThreadTitle, binding.t3ThreadTitle);
       assert.deepEqual(review.processedRequestIds, [requestId]);
       assert.deepEqual(review.activeItems, suggestions.items);
     },
@@ -252,9 +255,10 @@ test("start_review 默认先推后打开并立即返回，同一 requestId 重�
   const client = await startClient();
   for (const waitOption of [{}, { waitForUser: false }]) {
     const output = content(await client.callTool({
-      name: "start_review", arguments: { filePath, requestId, ...suggestions, ...waitOption },
+      name: "start_review", arguments: { filePath, requestId, ...suggestions, ...waitOption, ...binding },
     }, CallToolResultSchema, { timeout: 1_000 }));
     assert.equal(output.status, "opened");
+    assert.equal(output.t3Bound, true);
     assert.equal(output.queued, false);
     assert.equal(output.requestId, requestId);
     assert.equal(output.sessionId, "session-1");
@@ -290,11 +294,14 @@ test("离线 start_review 原子投递标准 inbox，同一请求重试保留第
   const requestId = "start-offline-1";
   const inboxPath = getInboxRequestPath(filePath, requestId);
   const start = async (summary: string) => content(await client.callTool({
-    name: "start_review", arguments: { filePath, ...suggestions, requestId, summary },
+    name: "start_review", arguments: {
+      filePath, ...suggestions, requestId, summary, t3ThreadId: "mcp:launch:offline", t3ThreadTitle: "仅用于桥接",
+    },
   }));
   const output = await start(suggestions.summary);
   assert.equal(output.status, "queued");
   assert.equal(output.queued, true);
+  assert.equal(output.t3Bound, null);
   assert.equal(output.inboxPath, inboxPath);
   const raw = await readFile(inboxPath, "utf8");
   const validated = validateInboxRequest(JSON.parse(raw));
@@ -319,7 +326,9 @@ test("默认等待提交，发送递增心跳并只处理匹配的文件与 wait
   const seenHeartbeats: number[] = [];
   const heartbeats = deferred<void>();
   const pending = client.callTool({
-    name: "open_review_session", arguments: { filePath, timeoutMs: 10_000, heartbeatMs: 50 },
+    name: "open_review_session", arguments: {
+      filePath, timeoutMs: 10_000, heartbeatMs: 50, t3ThreadId: "mcp:launch:wait-review", t3ThreadTitle: "等待提交",
+    },
   }, CallToolResultSchema, {
     timeout: 1_000,
     resetTimeoutOnProgress: true,
@@ -333,6 +342,8 @@ test("默认等待提交，发送递增心跳并只处理匹配的文件与 wait
   await heartbeats.promise;
   const submission = summarizeHumanSubmission(humanDraft(filePath));
   assert.ok(request.waitId);
+  assert.equal(request.t3ThreadId, "mcp:launch:wait-review");
+  assert.equal(request.t3ThreadTitle, "等待提交");
   const event = { type: "human_submitted", filePath, waitId: request.waitId, submission, note: "请先看批注" } as const;
   bridge.broadcast({ ...event, waitId: "another-request", note: "不匹配的会话" });
   bridge.broadcast({ ...event, filePath: filePath + ".other.md", note: "不匹配的文件" });
@@ -342,6 +353,7 @@ test("默认等待提交，发送递增心跳并只处理匹配的文件与 wait
   const output = content(response);
   assert.deepEqual(seenHeartbeats.slice(0, 2), [1, 2]);
   assert.equal(output.status, "submitted");
+  assert.equal(output.t3Bound, true);
   assert.equal(output.waitId, request.waitId);
   assert.equal(output.note, event.note);
   assert.deepEqual(output.submission, submission);
@@ -486,8 +498,10 @@ test("start_review 先投递，再尝试启动桌面端并打开原稿", { timeo
   const requestId = "startup-request";
   const inboxPath = getInboxRequestPath(filePath, requestId);
   const bridge = await startMockBridge(filePath, staged, {
-    async onOpen(_request, _response, review) {
+    async onOpen(request, _response, review) {
       assert.equal(review.currentVersionId, "v1", "重连后仍由桌面端消费 inbox");
+      assert.equal(request.t3ThreadId, "mcp:launch:cold-start");
+      assert.equal(request.t3ThreadTitle, "冷启动");
       const input = validateInboxRequest(JSON.parse(await readFile(inboxPath, "utf8")));
       assert.ok(input.ok);
       assert.equal(input.request.requestId, requestId);
@@ -500,10 +514,13 @@ test("start_review 先投递，再尝试启动桌面端并打开原稿", { timeo
     AIDOC_DESKTOP_LAUNCH_CMD: "node -e \"const fs = require('node:fs'); fs.accessSync(process.env.AIDOC_TEST_INBOX_PATH); fs.copyFileSync(process.env.AIDOC_TEST_BRIDGE_STAGED, process.env.AIDOC_BRIDGE_PATH)\"",
   });
   const output = content(await client.callTool({
-    name: "start_review", arguments: { filePath, requestId, ...suggestions },
+    name: "start_review", arguments: {
+      filePath, requestId, ...suggestions, t3ThreadId: "mcp:launch:cold-start", t3ThreadTitle: "冷启动",
+    },
   }));
   assert.equal(output.status, "opened");
   assert.equal(output.queued, true);
+  assert.equal(output.t3Bound, true);
   assert.equal(output.source, "bridge");
   await assert.rejects(access(sidecarPath), { code: "ENOENT" });
 });

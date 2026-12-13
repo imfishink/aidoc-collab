@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
-  createQuoteAnchor, getAidocChannelDir, getAidocOutboxDir, getInboxRequestPath, getOutboxSubmissionPath,
+  BRIDGE_ROUTES, createQuoteAnchor, getAidocChannelDir, getAidocOutboxDir, getInboxRequestPath, getOutboxSubmissionPath,
   getReviewSidecarPath, hashMarkdown,
 } from "@aidoc-collab/shared";
 import { _electron } from "playwright-core";
@@ -33,7 +33,7 @@ async function fixture(t) {
   await mkdir(profile);
   await writeFile(filePath, markdown);
   const mockT3 = await createMockT3(directory);
-  return { directory, filePath, discovery, env: {
+  return { directory, filePath, discovery, mockT3, env: {
     AIDOC_BRIDGE_PATH: discovery,
     AIDOC_DESKTOP_USER_DATA: profile,
     AIDOC_BINDINGS_PATH: join(directory, "bindings.json"),
@@ -367,6 +367,105 @@ async function stopDetachedDesktop(discovery) {
   }
   assert.fail("按需启动的 Electron 未在 5 秒内正常退出");
 }
+
+test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造绑定", { timeout: 40_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { filePath, discovery, env, mockT3 } = setup;
+  const bindingsPath = env.AIDOC_BINDINGS_PATH;
+  const threadId = "mcp:launch:" + "7".repeat(64);
+  const threadTitle = "当前 T3 审阅会话";
+
+  await withDesktop(setup, async (page) => {
+    await withClient(setup, async (client) => {
+      const start = (options = {}) => call(client, "start_review", { filePath, ...options });
+      const unbound = await start({ t3ThreadId: "  ", t3ThreadTitle: "仅有标题" });
+      assert.equal(unbound.t3Bound, false);
+      const bindButton = page.getByRole("button", { name: "绑定 T3", exact: true });
+      const boundButton = page.getByRole("button", { name: "已绑定 T3", exact: true });
+      await bindButton.waitFor();
+
+      const { port } = await readJson(discovery);
+      const forgedTarget = { t3ThreadId: "mcp:launch:forged", t3ThreadTitle: "伪造会话" };
+      const unauthorized = await fetch(`http://127.0.0.1:${port}${BRIDGE_ROUTES.openSession}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer invalid", "Content-Type": "application/json" },
+        body: JSON.stringify({ filePath, ...forgedTarget }),
+      });
+      assert.equal(unauthorized.status, 401);
+
+      async function writeInboxPair(review, requestId, proposedText) {
+        const request = {
+          schemaVersion: 1, requestId, documentPath: filePath, baseVersionId: review.currentVersionId,
+          baseMarkdownHash: hashMarkdown(markdown), createdAt,
+          groups: [reasonGroup("A", "orange", "缩短开场", "先说结论。")],
+          items: [edit(requestId, "A", lead, proposedText)],
+        };
+        const inbox = getInboxRequestPath(filePath, requestId);
+        const forged = getInboxRequestPath(filePath, requestId + "-forged");
+        await mkdir(dirname(inbox), { recursive: true });
+        await writeFile(forged, JSON.stringify({ ...request, requestId: requestId + "-forged", ...forgedTarget }));
+        await writeFile(inbox + ".tmp", JSON.stringify(request));
+        await rename(inbox + ".tmp", inbox);
+        await page.locator(".article .revision.added").filter({ hasText: proposedText }).waitFor();
+        assert.ok((await stat(forged)).isFile());
+        const { review: updated } = await call(client, "get_review_state", { filePath });
+        assert.ok(updated.processedRequestIds.includes(requestId));
+        assert.ok(!updated.processedRequestIds.includes(requestId + "-forged"));
+        return updated;
+      }
+
+      await writeInboxPair(unbound.review, "v12-before-binding", "先概括结论。");
+      await assert.rejects(stat(bindingsPath), { code: "ENOENT" });
+      await bindButton.waitFor();
+
+      const opened = await start({ t3ThreadId: `  ${threadId}  `, t3ThreadTitle: threadTitle });
+      assert.equal(opened.status, "opened");
+      assert.equal(opened.t3Bound, true);
+      await boundButton.waitFor();
+      const [binding] = await readJson(bindingsPath);
+      assert.equal(binding.documentPath, filePath);
+      assert.equal(binding.host, "t3");
+      assert.equal(binding.enabled, true);
+      assert.equal(binding.threadId, threadId);
+      assert.equal(binding.threadTitle, threadTitle);
+      assert.equal((await stat(bindingsPath)).mode & 0o777, 0o600);
+      const savedBinding = await fileSnapshot(bindingsPath);
+      await writeInboxPair(opened.review, "v12-after-binding", "直接说结论。");
+      assert.deepEqual(await fileSnapshot(bindingsPath), savedBinding);
+
+      await boundButton.click();
+      const threadField = page.getByLabel("T3 threadId");
+      const titleField = page.getByLabel("备注标题（选填）");
+      assert.equal(await threadField.inputValue(), threadId);
+      assert.equal(await titleField.inputValue(), threadTitle);
+      await page.getByRole("checkbox", { name: "提交时自动通知该 T3 会话" }).uncheck();
+      await page.getByRole("button", { name: "保存", exact: true }).click();
+      await bindButton.waitFor();
+      assert.equal((await start()).t3Bound, false);
+
+      assert.equal((await start({ t3ThreadId: threadId })).t3Bound, true);
+      await boundButton.waitFor();
+      assert.equal((await readJson(bindingsPath))[0].threadTitle, threadTitle);
+      const note = "请在原会话继续确认结论。";
+      await page.getByRole("button", { name: "人工修订", exact: true }).click();
+      await selectText(page, aside);
+      await page.getByRole("button", { name: "仅批注" }).click();
+      await page.getByRole("textbox", { name: "给 AI 留言" }).fill(note);
+      await page.getByRole("button", { name: "提交给原会话", exact: true }).click();
+      await page.getByText("已保存至 outbox，T3 通知已进入队列", { exact: true }).waitFor();
+      const { submissionId } = await call(client, "get_submission", { filePath });
+      const outbox = getOutboxSubmissionPath(filePath, submissionId);
+      const { args, message } = await readJson(mockT3.log);
+      assert.deepEqual(args, ["thread", "send", "--json", threadId, "-"]);
+      for (const part of [outbox, submissionId, note]) assert.ok(message.includes(part));
+
+      await boundButton.click();
+      await page.getByRole("button", { name: "解除绑定", exact: true }).click();
+      await bindButton.waitFor();
+      assert.deepEqual(await readJson(bindingsPath), []);
+    });
+  });
+});
 
 test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout: 30_000 }, async (t) => {
   const setup = await fixture(t);

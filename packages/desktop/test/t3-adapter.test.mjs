@@ -38,9 +38,19 @@ test("T3 仅使用本机启用绑定，并对每次保存只发送一次", async
   await saveBinding(document, { ...binding, enabled: false });
   assert.deepEqual(await notifyT3(record, outboxPath), { status: "disabled" });
   await assert.rejects(stat(log), { code: "ENOENT" });
-  await saveBinding(document, binding);
+  await saveBinding(document, { ...binding, threadId: `  ${binding.threadId}  `, threadTitle: "  协作  " });
   assert.equal((await stat(bindings)).mode & 0o777, 0o600);
-  assert.equal((await getBinding(document)).threadTitle, "协作");
+  const enabled = await getBinding(document);
+  assert.equal(enabled.host, "t3");
+  assert.equal(enabled.threadId, binding.threadId);
+  assert.equal(enabled.threadTitle, binding.threadTitle);
+  assert.equal(enabled.enabled, true);
+  const reopened = await saveBinding(document, { threadId: binding.threadId, enabled: true });
+  assert.equal(reopened.threadTitle, binding.threadTitle);
+  assert.equal(reopened.boundAt, enabled.boundAt);
+  const reassigned = await saveBinding(document, { threadId: "mcp:launch:another", enabled: true });
+  assert.equal(reassigned.threadTitle, undefined);
+  await saveBinding(document, binding);
 
   for (const [mockMode, expected] of [
     ["sent", "sent"], ["queued", "queued"], ["answered", "answered"], ["failed", "failed"],

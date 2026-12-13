@@ -1,6 +1,6 @@
 import electron = require("electron");
 const { contextBridge, ipcRenderer } = electron;
-import type { DesktopApi, DesktopEvent } from "./api.js";
+import type { BindingEvent, DesktopApi, DesktopEvent } from "./api.js";
 
 const api: DesktopApi = {
   current: () => ipcRenderer.invoke("document:current"),
@@ -10,6 +10,11 @@ const api: DesktopApi = {
   submit: (request) => ipcRenderer.invoke("document:submit", request),
   getBinding: (filePath) => ipcRenderer.invoke("t3:binding", filePath),
   saveBinding: (filePath, input) => ipcRenderer.invoke("t3:save-binding", filePath, input),
+  onBindingChange(listener) {
+    const callback = (_event: Electron.IpcRendererEvent, payload: BindingEvent) => listener(payload);
+    ipcRenderer.on("t3:binding-changed", callback);
+    return () => ipcRenderer.removeListener("t3:binding-changed", callback);
+  },
   onChange(listener) {
     const callback = (_event: Electron.IpcRendererEvent, payload: DesktopEvent) => listener(payload);
     ipcRenderer.on("document:changed", callback);

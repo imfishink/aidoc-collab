@@ -41,6 +41,11 @@ export interface BindingState {
   cliAvailable: boolean;
 }
 
+export interface BindingEvent {
+  filePath: string;
+  binding: TrustedThreadBinding | null;
+}
+
 export type T3Delivery =
   | { status: "unbound" | "disabled" | "sent" | "queued" | "answered" }
   | { status: "failed" | "uncertain"; reason: string };
@@ -58,5 +63,6 @@ export interface DesktopApi {
   submit(request: BridgeSubmitHumanRequest & { updatedAt: string }): Promise<DesktopSubmission>;
   getBinding(filePath: string): Promise<BindingState>;
   saveBinding(filePath: string, input: BindingInput | null): Promise<TrustedThreadBinding | null>;
+  onBindingChange(listener: (event: BindingEvent) => void): () => void;
   onChange(listener: (event: DesktopEvent) => void): () => void;
 }

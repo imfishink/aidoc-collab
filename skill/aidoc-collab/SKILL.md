@@ -1,11 +1,17 @@
 ---
 name: aidoc-collab
-description: 在 T3 Code（含 Antigravity）或其他可读写工作区的 AI 宿主中，通过「AI协作文档」的本地文件通道投递 Markdown 同因修订、接收创作者提交并继续下一轮。
+description: 在 T3 Code（含 Antigravity）或其他可读写工作区的 AI 宿主中，用「AI协作文档」打开 Markdown、投递同因修订、接收创作者提交并继续下一轮。支持本机 MCP 自动绑定当前 T3 会话。
 ---
 
 # AI 协作文档
 
-全程用工作区文件读写完成审阅协作，零 MCP 审批弹窗。每轮投递后结束本次回复，由桌面端或创作者在提交后唤醒会话，避开 300 秒等待超时。
+首次打开可由本机 MCP 自动绑定当前 T3 会话，绑定后各轮使用工作区文件读写，全程无需 MCP 审批弹窗。每轮投递后结束本次回复，由桌面端或创作者在提交后唤醒会话，避开 300 秒等待超时。
+
+## 首次打开与自动回传
+
+在 T3 Code 中，首次打开原稿时可用受信任的本机 MCP 调用 `start_review`，传入原稿的绝对路径 `filePath` 与当前会话的真实 `t3ThreadId`。可同时传入 `t3ThreadTitle` 和本轮建议。沿用默认的 `waitForUser: false`，打开后结束回复。首次调用所需审批由宿主决定。
+
+返回 `t3Bound: true` 表示桌面端已启用绑定，右上角显示绿色「已绑定 T3」。若只投递到收件箱，自动绑定尚未得到确认。无法取得当前会话 ID 或没有本机 MCP 时，可直接按下文投递文件，由创作者在桌面端绑定或回会话通知。后续各轮按下文使用 inbox 和 outbox。创作者可点击「已绑定 T3」查看当前会话、暂停通知或解除绑定。
 
 ## 1. 投递同因建议
 
@@ -63,4 +69,4 @@ description: 在 T3 Code（含 Antigravity）或其他可读写工作区的 AI �
 
 ## 文件边界
 
-伴生 `*.review.json` 由桌面端维护，AI 只读。原始 `.md` 保持干净，AI 不写修订标记或直接应用建议。建议只写 `.aidoc/inbox/`，正式提交只读 `.aidoc/outbox/`。
+伴生 `*.review.json` 由桌面端维护，AI 只读。原始 `.md` 保持干净，AI 不写修订标记或直接应用建议。建议通过 `.aidoc/inbox/` 投递，正式提交从 `.aidoc/outbox/` 读取。绑定参数只传给本机 MCP，禁止在 inbox JSON 中写入 `t3ThreadId`、`t3ThreadTitle` 或其他绑定设置。

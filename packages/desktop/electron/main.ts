@@ -2,9 +2,10 @@ import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
-  BridgeOpenSessionRequest, BridgePushAiRequest, BridgeSubmitHumanRequest, BridgeWsEvent, ReviewDocumentFile,
+  BridgeOpenSessionRequest, BridgeOpenSessionResponse, BridgePushAiRequest, BridgeSubmitHumanRequest,
+  BridgeWsEvent, ReviewDocumentFile, TrustedThreadBinding,
 } from "@aidoc-collab/shared";
-import type { BindingInput, DesktopSession, DraftRequest, ReviewDecision } from "./api.js";
+import type { BindingEvent, BindingInput, DesktopSession, DraftRequest, ReviewDecision } from "./api.js";
 import { startBridge } from "./bridge-service.js";
 import { watchInbox } from "./inbox-watcher.js";
 import {
@@ -103,11 +104,24 @@ function optionalString(value: unknown, field: string): string | undefined {
   return value;
 }
 
-async function openSession(request: BridgeOpenSessionRequest) {
+function publishBinding(filePath: string, binding: TrustedThreadBinding | null) {
+  window?.webContents.send("t3:binding-changed", { filePath, binding } satisfies BindingEvent);
+}
+
+// 此入口只由通过 Bearer 鉴权的桥接调用。收件箱走独立的建议消费流程。
+async function openSession(request: BridgeOpenSessionRequest): Promise<BridgeOpenSessionResponse> {
   const filePath = await documentPath(request.filePath);
   const title = optionalString(request.title, "title");
   const waitId = optionalString(request.waitId, "waitId");
+  const threadId = optionalString(request.t3ThreadId, "t3ThreadId")?.trim();
+  const threadTitle = optionalString(request.t3ThreadTitle, "t3ThreadTitle");
   const review = await loadReviewForEdit(filePath);
+  const binding = threadId
+    ? await saveBinding(filePath, { threadId, enabled: true, ...(threadTitle === undefined ? {} : { threadTitle }) })
+    : await getBinding(filePath).catch((error: unknown) => {
+      console.error("读取 T3 绑定失败", error);
+      return undefined;
+    });
   sessions.set(filePath, {
     ...(title ? { title } : {}),
     ...(waitId ? { waitId } : {}),
@@ -116,7 +130,8 @@ async function openSession(request: BridgeOpenSessionRequest) {
   const event = { filePath, ...(waitId ? { waitId } : {}) };
   bridge?.broadcast({ type: "session_opened", ...event });
   publish(review, true);
-  return { ok: true as const, ...event, review };
+  if (threadId && binding) publishBinding(filePath, binding);
+  return { ok: true, ...event, review, t3Bound: binding === undefined ? null : binding?.enabled === true };
 }
 
 async function submitHuman(request: BridgeSubmitHumanRequest, updatedAt?: string) {
@@ -204,7 +219,12 @@ function registerIpc() {
   });
   ipcMain.handle("t3:save-binding", (event, path: string, input: BindingInput | null) => {
     assertRenderer(event);
-    return queue(() => saveBinding(requireCurrentDocument(path), input));
+    return queue(async () => {
+      const filePath = requireCurrentDocument(path);
+      const binding = await saveBinding(filePath, input);
+      publishBinding(filePath, binding);
+      return binding;
+    });
   });
 }
 

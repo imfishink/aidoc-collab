@@ -59,8 +59,8 @@ export async function saveBinding(documentPath: string, input: BindingInput | nu
     || (input.threadTitle !== undefined && typeof input.threadTitle !== "string")) {
     throw new RequestError("请输入有效的 T3 threadId");
   }
-  const threadTitle = input.threadTitle?.trim();
   const previous = bindings.find((binding) => binding.documentPath === documentPath);
+  const threadTitle = input.threadTitle?.trim() ?? (previous?.threadId === threadId ? previous.threadTitle : undefined);
   const updatedAt = new Date().toISOString();
   const binding: TrustedThreadBinding = {
     documentPath, host: "t3", threadId, enabled: input.enabled,
