@@ -9,9 +9,13 @@ import {
   getReviewSidecarPath,
   pushVersionSnapshot,
 } from "@aidoc-collab/shared";
-import type { BridgePushAiRequest, ReviewDocumentFile } from "@aidoc-collab/shared";
+import type { BridgePushAiRequest, ReviewDocumentFile, ReviewSubmissionRecord } from "@aidoc-collab/shared";
 
-const validateReview = new Ajv2020().compile<ReviewDocumentFile>(schema);
+const validator = new Ajv2020().addSchema(schema, "review-document");
+const validateReview = validator.compile<ReviewDocumentFile>({ $ref: "review-document" });
+export const validateSubmissionRecord = validator.compile<ReviewSubmissionRecord>({
+  $ref: "review-document#/$defs/submissionRecord",
+});
 
 export async function resolveMarkdownPath(filePath: string): Promise<string> {
   if (extname(filePath).toLowerCase() !== ".md") throw new Error("请选择 .md 文件。");
@@ -33,7 +37,8 @@ export function parseReview(value: unknown, source: string): ReviewDocumentFile 
   return value;
 }
 
-async function readReview(filePath: string, sidecarPath: string) {
+export async function readLocalSnapshot(filePath: string) {
+  const sidecarPath = getReviewSidecarPath(filePath);
   const markdown = await readFile(filePath, "utf8");
   const raw = await readFile(sidecarPath, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
@@ -47,12 +52,13 @@ async function readReview(filePath: string, sidecarPath: string) {
   } catch {
     throw new Error(`审阅伴生文件不是有效的 JSON，请检查 ${sidecarPath}。`);
   }
-  return { markdown, review: parseReview(data, sidecarPath) };
+  const review = parseReview(data, sidecarPath);
+  return { markdown, review: { ...review, documentPath: filePath } };
 }
 
 export async function readLocalReview(filePath: string): Promise<ReviewDocumentFile> {
-  const { review } = await readReview(filePath, getReviewSidecarPath(filePath));
-  return { ...review, documentPath: filePath };
+  const { review } = await readLocalSnapshot(filePath);
+  return review;
 }
 
 export async function pushLocalSuggestions(request: BridgePushAiRequest, signal: AbortSignal) {
@@ -64,11 +70,10 @@ export async function pushLocalSuggestions(request: BridgePushAiRequest, signal:
     retries: { retries: 10, minTimeout: 30, maxTimeout: 150 },
   });
   try {
-    const { review, markdown } = await readReview(filePath, sidecarPath);
+    const { review, markdown } = await readLocalSnapshot(filePath);
     // 桌面端只把草稿写到活动区，开始下一轮前须把它归档到当前版本。
     const previous = {
       ...review,
-      documentPath: filePath,
       versions: review.versions.map((version) => version.id === review.currentVersionId
         ? { ...version, groups: review.activeGroups, items: review.activeItems }
         : version),

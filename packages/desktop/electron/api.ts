@@ -1,9 +1,12 @@
-import type { BridgeSubmitHumanRequest, ReviewDocumentFile, RevisionItem, ReasonGroup } from "@aidoc-collab/shared";
+import type {
+  BridgeSubmitHumanRequest, ReviewDocumentFile, RevisionItem, ReasonGroup, TrustedThreadBinding,
+} from "@aidoc-collab/shared";
 
 export interface DesktopSession {
   review: ReviewDocumentFile;
   title?: string;
   waitId?: string;
+  inboxConflicts?: number;
 }
 
 export interface DesktopEvent {
@@ -27,11 +30,33 @@ export interface ReviewDecision {
   status: "accepted" | "rejected";
 }
 
+export interface BindingInput {
+  threadId: string;
+  threadTitle?: string;
+  enabled: boolean;
+}
+
+export interface BindingState {
+  binding: TrustedThreadBinding | null;
+  cliAvailable: boolean;
+}
+
+export type T3Delivery =
+  | { status: "unbound" | "disabled" | "sent" | "queued" | "answered" }
+  | { status: "failed" | "uncertain"; reason: string };
+
+export interface DesktopSubmission {
+  outboxPath: string;
+  delivery: T3Delivery;
+}
+
 export interface DesktopApi {
   current(): Promise<DesktopSession | null>;
   openFile(): Promise<DesktopSession | null>;
   saveDraft(request: DraftRequest): Promise<DesktopSession>;
   decide(request: ReviewDecision): Promise<DesktopSession>;
-  submit(request: BridgeSubmitHumanRequest & { updatedAt: string }): Promise<DesktopSession>;
+  submit(request: BridgeSubmitHumanRequest & { updatedAt: string }): Promise<DesktopSubmission>;
+  getBinding(filePath: string): Promise<BindingState>;
+  saveBinding(filePath: string, input: BindingInput | null): Promise<TrustedThreadBinding | null>;
   onChange(listener: (event: DesktopEvent) => void): () => void;
 }

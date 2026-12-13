@@ -50,6 +50,7 @@ export interface BridgeOpenSessionResponse {
 
 export interface BridgePushAiRequest {
   filePath: string;
+  requestId?: string;
   groups: ReasonGroup[];
   items: RevisionItem[];
   summary?: string;

@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import { createQuoteAnchor, getReviewSidecarPath } from "@aidoc-collab/shared";
+import {
+  createQuoteAnchor, getAidocChannelDir, getAidocOutboxDir, getInboxRequestPath, getOutboxSubmissionPath,
+  getReviewSidecarPath, hashMarkdown,
+} from "@aidoc-collab/shared";
 import { _electron } from "playwright-core";
 import { selectText } from "../packages/desktop/scripts/select-text.mjs";
+import { createMockT3 } from "../packages/desktop/test/mock-t3.mjs";
 
 const desktopDir = fileURLToPath(new URL("../packages/desktop/", import.meta.url));
 const cliPath = fileURLToPath(new URL("../packages/mcp-server/dist/cli.js", import.meta.url));
@@ -28,7 +32,29 @@ async function fixture(t) {
   const profile = join(directory, "electron");
   await mkdir(profile);
   await writeFile(filePath, markdown);
-  return { directory, filePath, discovery, env: { AIDOC_BRIDGE_PATH: discovery, AIDOC_DESKTOP_USER_DATA: profile } };
+  const mockT3 = await createMockT3(directory);
+  return { directory, filePath, discovery, env: {
+    AIDOC_BRIDGE_PATH: discovery,
+    AIDOC_DESKTOP_USER_DATA: profile,
+    AIDOC_BINDINGS_PATH: join(directory, "bindings.json"),
+    T3CODE_CLI_PATH: mockT3.cli,
+  } };
+}
+
+async function withDesktop({ env, discovery }, run) {
+  const electron = await _electron.launch({
+    cwd: desktopDir, args: [desktopDir], env: { ...process.env, ...env }, timeout: 15_000,
+  });
+  try {
+    const page = await electron.firstWindow({ timeout: 8_000 });
+    page.setDefaultTimeout(7_000);
+    await page.getByText("AI协作文档", { exact: true }).waitFor();
+    assert.equal((await readJson(discovery)).pid, electron.process().pid);
+    await run(page);
+  } finally {
+    await electron.close();
+    await assert.rejects(stat(discovery), { code: "ENOENT" });
+  }
 }
 
 async function withClient({ directory, env }, run) {
@@ -44,7 +70,9 @@ async function withClient({ directory, env }, run) {
     await client.connect(transport);
     return await run(client);
   } finally {
+    const pid = transport.pid;
     await client.close();
+    if (pid !== null) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   }
 }
 
@@ -69,19 +97,16 @@ function edit(id, groupId, originalText, proposedText) {
 
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
 
+async function fileSnapshot(path) {
+  const [content, info] = await Promise.all([readFile(path, "utf8"), stat(path, { bigint: true })]);
+  return { content, inode: info.ino, modified: info.mtimeNs };
+}
+
 test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_000 }, async (t) => {
   const setup = await fixture(t);
-  const { filePath, discovery, env } = setup;
+  const { filePath } = setup;
   const sidecar = getReviewSidecarPath(filePath);
-  const electron = await _electron.launch({
-    cwd: desktopDir, args: [desktopDir], env: { ...process.env, ...env }, timeout: 15_000,
-  });
-  try {
-    const page = await electron.firstWindow({ timeout: 8_000 });
-    page.setDefaultTimeout(7_000);
-    await page.getByText("AI协作文档", { exact: true }).waitFor();
-    assert.equal((await readJson(discovery)).pid, electron.process().pid);
-
+  await withDesktop(setup, async (page) => {
     await withClient(setup, async (client) => {
       const first = {
         filePath,
@@ -137,7 +162,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       const reason = "先把结论说清楚，再邀请读者判断。";
       await page.getByRole("textbox", { name: "共用理由" }).fill(reason);
       assert.ok(waiting, "未点击提交前 MCP 调用应继续等待");
-      await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).click();
+      await page.getByRole("button", { name: "提交给原会话", exact: true }).click();
       const answer = await Promise.race([opening,
         delay(2_000, null, { ref: false }).then(() => assert.fail("点击提交后 2 秒内 MCP 尚未解除等待")),
       ]);
@@ -160,7 +185,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(comments[0].groupId, group.id);
       assert.equal(comments[0].anchor.exact, aside);
       assert.equal(comments[0].proposedText, "");
-      await page.getByText("已提交给原 AI 会话", { exact: true }).waitFor();
+      await page.getByText("已保存至 outbox，并提交给原 AI 会话", { exact: true }).waitFor();
       assert.equal(await readFile(filePath, "utf8"), markdown);
 
       const feedback = { status: "accepted", message: "已采纳开场改字，并按批注保留判断空间。",
@@ -197,10 +222,129 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.equal(state.source, "bridge");
       assert.deepEqual(state.review, persisted);
     });
-  } finally {
-    await electron.close();
-    await assert.rejects(stat(discovery), { code: "ENOENT" });
+  });
+});
+
+test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 50_000 }, async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  const sidecar = getReviewSidecarPath(filePath);
+  const original = await fileSnapshot(filePath);
+  let outboxPath;
+  let frozenOutbox;
+  let frozenRecord;
+
+  async function checkUnopened(client, source) {
+    const state = await call(client, "get_review_state", { filePath });
+    assert.equal(state.source, source);
+    assert.equal(state.review.currentVersionId, "v1");
+    const submission = await call(client, "get_submission", { filePath });
+    assert.equal(submission.status, "no_submission");
+    await assert.rejects(stat(sidecar), { code: "ENOENT" });
+    await assert.rejects(stat(getAidocChannelDir(filePath)), { code: "ENOENT" });
+    assert.deepEqual(await fileSnapshot(filePath), original);
   }
+
+  await withClient(setup, (client) => checkUnopened(client, "sidecar"));
+  await withDesktop(setup, async (page) => {
+    await withClient(setup, async (client) => {
+      await checkUnopened(client, "bridge");
+      const group = reasonGroup("A", "orange", "缩短开场", "第一句先给结论。");
+      const online = {
+        filePath, requestId: "v11-online", title: "v1.1 文件通道验收", waitForUser: false,
+        groups: [group], items: [edit("online-1", "A", lead, "先给结论。")],
+      };
+      const start = (input) => call(client, "start_review", input, { timeout: 8_000 });
+      const results = await Promise.all([start(online), start(online)]);
+      for (const opened of results) {
+        assert.equal(opened.source, "bridge");
+        assert.equal(opened.status, "opened");
+        assert.equal(opened.requestId, online.requestId);
+        assert.equal(opened.versionId, "v2");
+        assert.equal(opened.waitId, undefined);
+        assert.equal(opened.review.submissions?.length ?? 0, 0);
+        assert.deepEqual(opened.review.activeItems, online.items);
+      }
+      await page.getByRole("button", { name: online.title, exact: true }).waitFor();
+      await page.locator(".article .revision.added").filter({ hasText: "先给结论。" }).waitFor();
+      const current = await readJson(sidecar);
+      assert.deepEqual(current.versions.map(({ id }) => id), ["v1", "v2"]);
+      assert.deepEqual(current.processedRequestIds, [online.requestId]);
+
+      const request = {
+        schemaVersion: 1, requestId: "v11-inbox", documentPath: filePath, sessionId: current.sessionId,
+        roundId: current.activeRoundId, baseVersionId: current.currentVersionId, baseMarkdownHash: hashMarkdown(markdown),
+        groups: [group], items: [edit("inbox-1", "A", lead, "先写清楚结论。")], createdAt,
+      };
+      const pending = getInboxRequestPath(filePath, request.requestId);
+      const archived = join(dirname(pending), "processed", request.requestId + ".json");
+      await mkdir(dirname(pending), { recursive: true });
+      await writeFile(pending + ".tmp", JSON.stringify(request));
+      await rename(pending + ".tmp", pending);
+      await page.locator(".article .revision.added").filter({ hasText: "先写清楚结论。" }).waitFor();
+      assert.deepEqual(await readJson(archived), request);
+      await assert.rejects(stat(pending), { code: "ENOENT" });
+      const afterInbox = await fileSnapshot(sidecar);
+      const replayed = await start({ ...online, requestId: request.requestId, groups: request.groups, items: request.items });
+      assert.equal(replayed.versionId, "v3");
+      assert.deepEqual(replayed.review.processedRequestIds, [online.requestId, request.requestId]);
+      assert.deepEqual(replayed.review.activeItems, request.items);
+      assert.deepEqual(await fileSnapshot(sidecar), afterInbox);
+
+      await page.getByRole("button", { name: "人工修订", exact: true }).click();
+      await selectText(page, aside);
+      await page.getByRole("button", { name: "仅批注" }).click();
+      await page.locator(".article .revision.commented").waitFor();
+      const note = "请在下一轮保留这个问题。";
+      await page.getByRole("textbox", { name: "给 AI 留言" }).fill(note);
+      await page.getByRole("button", { name: "提交到 outbox", exact: true }).click();
+      await page.getByText("已保存至 outbox（未绑定 T3）", { exact: true }).waitFor();
+      const saved = await readJson(sidecar);
+      const [record] = saved.submissions;
+      assert.equal(saved.submissions.length, 1);
+      assert.equal(saved.latestSubmissionId, record.submissionId);
+      assert.equal(record.baseVersionId, "v3");
+      assert.equal(record.baseMarkdownHash, hashMarkdown(markdown));
+      assert.equal(record.note, note);
+      assert.equal(record.submission.ungrouped.comments[0].anchor.exact, aside);
+      outboxPath = getOutboxSubmissionPath(filePath, record.submissionId);
+      assert.deepEqual(await readJson(outboxPath), { schemaVersion: 1, ...record });
+      frozenOutbox = await fileSnapshot(outboxPath);
+      frozenRecord = record;
+
+      // 下一轮建立新的活动版本，已提交的用户意见应保持原样。
+      const next = await start({ ...online, requestId: "v11-followup" });
+      assert.equal(next.versionId, "v4");
+      assert.deepEqual(next.review.submissions, [record]);
+      const persisted = await fileSnapshot(sidecar);
+      for (const query of [{}, { submissionId: record.submissionId }, { roundId: record.roundId }]) {
+        const { message, filePath: path, source, status, ...submission } = await call(client, "get_submission", { filePath, ...query });
+        assert.equal(path, filePath);
+        assert.equal(source, "bridge");
+        assert.equal(status, "submitted");
+        assert.deepEqual(submission, record);
+      }
+      const state = await call(client, "get_review_state", { filePath });
+      assert.equal(state.source, "bridge");
+      assert.deepEqual(state.review, next.review);
+      assert.deepEqual(await fileSnapshot(sidecar), persisted);
+      assert.deepEqual(await fileSnapshot(outboxPath), frozenOutbox);
+      assert.deepEqual(await readdir(getAidocOutboxDir(filePath)), [record.submissionId + ".json"]);
+      assert.deepEqual(await fileSnapshot(filePath), original);
+    });
+  });
+
+  const persisted = await fileSnapshot(sidecar);
+  await withClient(setup, async (client) => {
+    const state = await call(client, "get_review_state", { filePath });
+    assert.equal(state.source, "sidecar");
+    assert.equal(state.review.currentVersionId, "v4");
+    const submission = await call(client, "get_submission", { filePath, submissionId: frozenRecord.submissionId });
+    assert.equal(submission.source, "outbox");
+    assert.deepEqual(submission.submission, frozenRecord.submission);
+  });
+  assert.deepEqual(await fileSnapshot(sidecar), persisted);
+  assert.deepEqual(await fileSnapshot(outboxPath), frozenOutbox);
 });
 
 async function stopDetachedDesktop(discovery) {
@@ -210,16 +354,18 @@ async function stopDetachedDesktop(discovery) {
   });
   if (!info) return;
   assert.ok(Number.isInteger(info.pid) && info.pid > 0);
-  try {
-    process.kill(info.pid, "SIGTERM");
-    for (let attempt = 0; attempt < 100; attempt++) {
+  process.kill(info.pid, "SIGTERM");
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
       process.kill(info.pid, 0);
-      await delay(50);
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+      await assert.rejects(stat(discovery), { code: "ENOENT" });
+      return;
     }
-    process.kill(info.pid, "SIGKILL");
-  } catch (error) {
-    if (error.code !== "ESRCH") throw error;
+    await delay(50);
   }
+  assert.fail("按需启动的 Electron 未在 5 秒内正常退出");
 }
 
 test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout: 30_000 }, async (t) => {

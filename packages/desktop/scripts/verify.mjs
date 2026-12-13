@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron } from "playwright-core";
 import { WebSocket } from "ws";
-import { BRIDGE_ROUTES, createQuoteAnchor, getReviewSidecarPath } from "@aidoc-collab/shared";
+import {
+  BRIDGE_ROUTES, createQuoteAnchor, getAidocInboxDir, getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown,
+} from "@aidoc-collab/shared";
 import { selectText } from "./select-text.mjs";
+import { createMockT3 } from "../test/mock-t3.mjs";
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
 const screenshotDir = process.argv[2] ? resolve(process.argv[2]) : undefined;
@@ -19,10 +22,14 @@ async function launch(mode) {
   try {
     const userData = join(scratch, "electron");
     await mkdir(userData);
+    const mock = await createMockT3(scratch);
     electron = await _electron.launch({
       cwd: packageDir,
       args: [packageDir, ...(mode ? ["--demo=" + mode] : [])],
-      env: { ...process.env, AIDOC_BRIDGE_PATH: bridgePath, AIDOC_DESKTOP_USER_DATA: userData },
+      env: {
+        ...process.env, AIDOC_BRIDGE_PATH: bridgePath, AIDOC_DESKTOP_USER_DATA: userData,
+        AIDOC_BINDINGS_PATH: join(scratch, "本机设置", "bindings.json"), T3CODE_CLI_PATH: mock.cli,
+      },
       timeout: 15000,
     });
     const page = await electron.firstWindow();
@@ -32,7 +39,7 @@ async function launch(mode) {
     await page.getByText("AI协作文档", { exact: true }).waitFor();
     const discovery = JSON.parse(await readFile(bridgePath, "utf8"));
     assert.equal((await stat(bridgePath)).mode & 0o777, 0o600);
-    return { electron, page, scratch, bridgePath, discovery };
+    return { electron, page, scratch, bridgePath, discovery, mock };
   } catch (error) {
     try { await electron?.close(); }
     finally { await rm(scratch, { recursive: true, force: true }); }
@@ -73,6 +80,9 @@ async function verifyBridge() {
   socket.on("message", (data) => events.push(JSON.parse(data.toString())));
   try {
     await once(socket, "open");
+    const route = BRIDGE_ROUTES.state + "?filePath=" + encodeURIComponent(filePath);
+    assert.equal((await get(route)).review.currentVersionId, "v1");
+    await assert.rejects(stat(getReviewSidecarPath(filePath)), { code: "ENOENT" });
     await running.electron.evaluate(({ dialog }, path) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
     }, filePath);
@@ -84,6 +94,11 @@ async function verifyBridge() {
     const open = await post(BRIDGE_ROUTES.openSession, { filePath, waitId: "wait-verify" });
     assert.equal(open.review.currentVersionId, "v1");
     await page.getByText("AI 会话已连接", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "绑定 T3", exact: true }).click();
+    await page.getByText("已检测到 t3 CLI", { exact: true }).waitFor();
+    await page.getByLabel("T3 threadId").fill("mcp:launch:verify-test");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await page.getByRole("button", { name: "已绑定 T3", exact: true }).waitFor();
     assert.equal(await page.locator(".article ul, .article blockquote").count(), 2);
     await selectText(page, "第一句可以写得更直接。");
     await page.keyboard.insertText("开门见山。");
@@ -95,16 +110,24 @@ async function verifyBridge() {
     await page.getByRole("checkbox", { name: "勾选纯批注" }).check();
     await page.getByRole("button", { name: /^合并为同一理由/ }).click();
     await page.getByRole("textbox", { name: "共用理由" }).fill("把要说的事提前。");
-    await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).click();
-    await page.getByText("已提交给原 AI 会话", { exact: true }).waitFor();
+    await page.getByRole("textbox", { name: "给 AI 留言" }).fill("请顺便检查段落顺序。");
+    await page.getByRole("button", { name: "提交给原会话", exact: true }).click();
+    await page.getByText("已保存至 outbox，T3 通知已进入队列", { exact: true }).waitFor();
     const event = events.find(({ type }) => type === "human_submitted");
     assert.equal(event.waitId, "wait-verify");
     assert.equal(event.submission.groups[0].group.reason, "把要说的事提前。");
     assert.equal(event.submission.groups[0].changes.length, 1);
     assert.equal(event.submission.groups[0].comments.length, 1);
+    assert.equal(event.note, "请顺便检查段落顺序。");
     assert.equal(await readFile(filePath, "utf8"), raw);
-    const state = await get(BRIDGE_ROUTES.state + "?filePath=" + encodeURIComponent(filePath));
+    const state = await get(route);
     assert.equal(state.review.activeItems.length, 2);
+    const outboxPath = getOutboxSubmissionPath(filePath, state.review.latestSubmissionId);
+    const outbox = JSON.parse(await readFile(outboxPath, "utf8"));
+    assert.deepEqual(outbox.submission, event.submission);
+    const t3 = JSON.parse(await readFile(running.mock.log, "utf8"));
+    assert.deepEqual(t3.args, ["thread", "send", "--json", "mcp:launch:verify-test", "-"]);
+    assert.ok(t3.message.includes(outboxPath) && t3.message.includes(event.note));
 
     const stamp = new Date().toISOString();
     const group = { id: "A", label: "A", color: "orange", author: "ai", title: "提早说结论", reason: "先说重点", createdAt: stamp };
@@ -145,6 +168,7 @@ async function verifyBridge() {
     assert.ok(events.some(({ type, review }) => type === "state_updated" && review.currentVersionId === "v2"));
     const external = await post(BRIDGE_ROUTES.submitHuman, { filePath, groups: [], items: [], note: "验收" });
     assert.equal(external.note, "验收");
+    assert.equal((await readFile(running.mock.log, "utf8")).trim().split("\n").length, 1);
     const finalMarkdown = await readFile(filePath, "utf8");
     const originalText = "先讲结论。";
     const start = finalMarkdown.indexOf(originalText);
@@ -160,7 +184,36 @@ async function verifyBridge() {
     await page.getByLabel("版本历史").selectOption("v5");
     await page.getByRole("button", { name: /提早说结论/ }).click();
     await page.getByText("已拒绝", { exact: true }).waitFor();
+    await page.getByLabel("版本历史").selectOption("");
+    const latest = (await get(route)).review;
+    const inbox = getAidocInboxDir(filePath);
+    await mkdir(inbox, { recursive: true });
+    const request = {
+      schemaVersion: 1, requestId: "electron-inbox", documentPath: filePath, sessionId: latest.sessionId,
+      roundId: latest.activeRoundId, baseVersionId: latest.currentVersionId, baseMarkdownHash: hashMarkdown(finalMarkdown),
+      groups: [group], items: [{ ...change("inbox-ai", "第一句可以写得更直接。", "从结论说起。"),
+        originalText, anchor: createQuoteAnchor(finalMarkdown, start, start + originalText.length) }], createdAt: stamp,
+    };
+    async function writeInbox(input) {
+      const target = join(inbox, input.requestId + ".json");
+      await writeFile(target + ".tmp", JSON.stringify(input));
+      await rename(target + ".tmp", target);
+    }
+    await writeInbox(request);
+    await page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
+    await page.setViewportSize({ width: 850, height: 570 });
+    assert.ok(await page.locator(".toolbar").evaluate((toolbar) => toolbar.scrollWidth <= toolbar.clientWidth));
+    await page.setViewportSize({ width: 1440, height: 900 });
+    assert.ok((await stat(join(inbox, "processed", "electron-inbox.json"))).isFile());
+    await writeInbox({ ...request, requestId: "electron-conflict" });
+    await page.getByText(/AI 建议与当前文档版本不一致/u).waitFor();
+    assert.deepEqual((await get(route)).review.processedRequestIds, ["electron-inbox"]);
+    assert.ok((await stat(join(inbox, "electron-conflict.json"))).isFile());
+    await page.getByRole("button", { name: "已绑定 T3", exact: true }).click();
+    await page.getByRole("button", { name: "解除绑定", exact: true }).click();
+    await page.getByRole("button", { name: "绑定 T3", exact: true }).waitFor();
     console.log("离线打开、桥接、混合修订、合并、回传、历史和逐条采纳／拒绝均通过。");
+    console.log("只读状态、outbox、T3 绑定与队列回执、inbox 实时更新与版本冲突提示均通过。");
   } finally {
     socket.close();
     await close(running);

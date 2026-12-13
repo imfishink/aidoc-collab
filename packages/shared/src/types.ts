@@ -3,6 +3,7 @@ export type GroupColorToken = "orange" | "cyan" | "violet" | "amber" | "emerald"
 export type RevisionKind = "edit" | "delete" | "insert" | "comment";
 export type RevisionStatus = "pending" | "accepted" | "rejected";
 export type HumanFeedbackStatus = "accepted" | "modified" | "rejected";
+export type ReviewRoundStatus = "open" | "submitted" | "superseded";
 
 export const GROUP_COLOR_PALETTE = {
   orange: "#FF8D24",
@@ -66,6 +67,11 @@ export interface ReviewDocumentFile {
   versions: VersionSnapshot[];
   activeGroups: ReasonGroup[];
   activeItems: RevisionItem[];
+  sessionId?: string;
+  activeRoundId?: string;
+  processedRequestIds?: string[];
+  submissions?: ReviewSubmissionRecord[];
+  latestSubmissionId?: string;
 }
 
 export interface HumanSubmissionItems {
@@ -83,4 +89,16 @@ export interface HumanSubmissionSummary {
   markdown: string;
   groups: HumanSubmissionGroup[];
   ungrouped: HumanSubmissionItems;
+}
+
+export interface ReviewSubmissionRecord {
+  readonly submissionId: string;
+  readonly sessionId: string;
+  readonly roundId: string;
+  readonly documentPath: string;
+  readonly baseVersionId: string;
+  readonly baseMarkdownHash: string;
+  readonly submittedAt: string;
+  readonly note?: string;
+  readonly submission: HumanSubmissionSummary;
 }

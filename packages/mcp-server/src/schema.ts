@@ -37,29 +37,55 @@ const revisionItem = z.strictObject({
 
 const filePath = z.string().min(1).refine((path) => !path.includes("\0"), "文件路径不能包含空字符");
 const timerMs = z.int().positive().max(2_147_483_647);
+const aiGroups = z.array(reasonGroup.extend({ author: z.literal("ai") }));
+const aiItems = z.array(revisionItem.extend({ author: z.literal("ai") }));
+const summary = z.string().optional();
+const reviewOptions = {
+  title: z.string().optional(),
+  requestId: z.string().min(1).optional(),
+  groups: aiGroups.optional(),
+  items: aiItems.optional(),
+  summary,
+};
+const suggestionIds = {
+  message: "原因分组和修订的编号须各自唯一，修订引用的分组须随本轮一并提供。",
+};
 
 export const getReviewInput = z.object({ filePath });
+export const getSubmissionInput = z.object({
+  filePath,
+  submissionId: z.string().min(1).optional(),
+  roundId: z.string().min(1).optional(),
+});
 export const openReviewInput = z.object({
   filePath: filePath.refine(isAbsolute, "请输入 Markdown 文件的绝对路径"),
-  title: z.string().optional(),
+  ...reviewOptions,
   waitForUser: z.boolean().default(true),
   timeoutMs: timerMs.default(1_800_000),
   heartbeatMs: timerMs.default(15_000),
-});
+}).refine(validSuggestionIds, suggestionIds);
+
+export const startReviewInput = z.object({
+  filePath,
+  ...reviewOptions,
+  waitForUser: z.boolean().default(false),
+}).refine(validSuggestionIds, suggestionIds);
 
 export const pushAiInput = z.object({
   filePath,
-  groups: z.array(reasonGroup.extend({ author: z.literal("ai") })),
-  items: z.array(revisionItem.extend({ author: z.literal("ai") })),
-  summary: z.string().optional(),
-}).refine(({ groups, items }) => {
+  groups: aiGroups,
+  items: aiItems,
+  summary,
+}).refine(validSuggestionIds, suggestionIds);
+
+function validSuggestionIds(
+  { groups = [], items = [] }: { groups?: z.infer<typeof aiGroups> | undefined; items?: z.infer<typeof aiItems> | undefined },
+) {
   const groupIds = new Set(groups.map(({ id }) => id));
   const itemIds = new Set(items.map(({ id }) => id));
   return groupIds.size === groups.length && itemIds.size === items.length
     && items.every(({ groupId }) => groupId === undefined || groupIds.has(groupId));
-}, {
-  message: "原因分组和修订的编号须各自唯一，修订引用的分组须随本轮一并提供。",
-});
+}
 
 const submissionItems = {
   changes: z.array(revisionItem),

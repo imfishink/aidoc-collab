@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,8 +10,14 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   createInitialReviewFile,
   createQuoteAnchor,
+  createSubmissionRecord,
+  getAidocInboxDir,
+  getInboxRequestPath,
+  getOutboxSubmissionPath,
   getReviewSidecarPath,
+  hashMarkdown,
   summarizeHumanSubmission,
+  validateInboxRequest,
 } from "@aidoc-collab/shared";
 import type { BridgeOpenSessionRequest, ReasonGroup, ReviewDocumentFile, RevisionItem } from "@aidoc-collab/shared";
 import { startMockBridge } from "./mock-bridge.js";
@@ -99,15 +105,23 @@ function errorText(value: unknown) {
   return first.text;
 }
 
-test("stdio 注册三个工具，非阻塞打开返回状态并可通过桥接查询", { timeout: 5_000 }, async (t) => {
+test("stdio 注册五个工具及能力标注，旧入口仍可非阻塞打开和查询", { timeout: 5_000 }, async (t) => {
   const { filePath, discoveryPath, directory, startClient } = await fixture(t);
   let opened: BridgeOpenSessionRequest | undefined;
   const bridge = await startMockBridge(filePath, discoveryPath, { onOpen: (request) => { opened = request; } });
   t.after(() => bridge.close());
   const client = await startClient();
-  assert.deepEqual((await client.listTools()).tools.map(({ name }) => name), [
-    "open_review_session", "get_review_state", "push_ai_suggestions",
+  const tools = (await client.listTools()).tools;
+  assert.deepEqual(tools.map(({ name }) => name), [
+    "open_review_session", "start_review", "get_review_state", "get_submission", "push_ai_suggestions",
   ]);
+  const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  for (const name of ["get_review_state", "get_submission"]) {
+    assert.deepEqual(tools.find((tool) => tool.name === name)?.annotations, readOnly);
+  }
+  assert.deepEqual(tools.find(({ name }) => name === "start_review")?.annotations, {
+    ...readOnly, readOnlyHint: false, idempotentHint: false,
+  });
 
   const alias = join(directory, "别名.md");
   await symlink(filePath, alias);
@@ -121,6 +135,179 @@ test("stdio 注册三个工具，非阻塞打开返回状态并可通过桥接�
   const state = content(await client.callTool({ name: "get_review_state", arguments: { filePath } }));
   assert.equal(state.source, "bridge");
   assert.deepEqual(state.review, open.review);
+});
+
+test("离线状态和提交查询只读，缺失文件时不创建伴生文件或通道目录", { timeout: 5_000 }, async (t) => {
+  const { directory, filePath, sidecarPath, startClient } = await fixture(t);
+  const client = await startClient();
+  const before = await readdir(directory);
+  const state = content(await client.callTool({ name: "get_review_state", arguments: { filePath } }));
+  const initial = state.review as ReviewDocumentFile;
+  assert.equal(state.source, "sidecar");
+  assert.equal(initial.currentVersionId, "v1");
+  assert.equal(initial.versions[0]?.markdown, markdown);
+  const absent = content(await client.callTool({ name: "get_submission", arguments: { filePath } }));
+  assert.equal(absent.status, "no_submission");
+  assert.deepEqual(await readdir(directory), before);
+
+  const raw = JSON.stringify(humanDraft(filePath));
+  await writeFile(sidecarPath, raw);
+  const { mtimeMs } = await stat(sidecarPath);
+  await client.callTool({ name: "get_review_state", arguments: { filePath } });
+  assert.equal((await stat(sidecarPath)).mtimeMs, mtimeMs);
+  assert.equal(await readFile(sidecarPath, "utf8"), raw);
+  assert.equal(await readFile(filePath, "utf8"), markdown);
+});
+
+function formalSubmission(filePath: string, sequence: number) {
+  return createSubmissionRecord({
+    submissionId: `submission-${sequence}`,
+    sessionId: "session-1",
+    roundId: `round-${sequence}`,
+    documentPath: filePath,
+    baseVersionId: "v1",
+    baseMarkdownHash: hashMarkdown(markdown),
+    submittedAt: `2026-12-13T00:00:0${sequence}.000Z`,
+    note: "请先看批注",
+    submission: summarizeHumanSubmission(humanDraft(filePath)),
+  });
+}
+
+test("离线按最新指针读 outbox，按轮次读旧提交，整份提交保留冻结内容", { timeout: 5_000 }, async (t) => {
+  const { filePath, sidecarPath, startClient } = await fixture(t);
+  const first = formalSubmission(filePath, 1);
+  const latest = formalSubmission(filePath, 2);
+  const outboxPath = getOutboxSubmissionPath(filePath, latest.submissionId);
+  await mkdir(dirname(outboxPath), { recursive: true });
+  const outboxRaw = JSON.stringify({ ...latest, schemaVersion: 1 });
+  await writeFile(outboxPath, outboxRaw);
+  const sidecarRaw = JSON.stringify({
+    ...humanDraft(filePath), activeItems: [], submissions: [first], latestSubmissionId: latest.submissionId,
+  });
+  await writeFile(sidecarPath, sidecarRaw);
+  const client = await startClient();
+  const get = async (query = {}) => content(await client.callTool({ name: "get_submission", arguments: { filePath, ...query } }));
+
+  const output = await get();
+  assert.equal(output.status, "submitted");
+  assert.equal(output.source, "outbox");
+  assert.equal(output.submissionId, latest.submissionId);
+  assert.deepEqual(output.submission, latest.submission);
+  assert.equal(output.note, latest.note);
+  assert.equal((await get({ submissionId: latest.submissionId, roundId: latest.roundId })).source, "outbox");
+  assert.equal((await get({ submissionId: latest.submissionId, roundId: first.roundId })).status, "no_submission");
+  const byRound = await get({ roundId: first.roundId });
+  assert.equal(byRound.source, "sidecar");
+  assert.equal(byRound.submissionId, first.submissionId);
+  assert.equal(await readFile(outboxPath, "utf8"), outboxRaw);
+  assert.equal(await readFile(sidecarPath, "utf8"), sidecarRaw);
+});
+
+test("没有提交索引时只从同一文档的正式发件记录恢复", { timeout: 5_000 }, async (t) => {
+  const { directory, filePath, sidecarPath, startClient } = await fixture(t);
+  const record = formalSubmission(filePath, 1);
+  const other = formalSubmission(join(directory, "另一篇.md"), 2);
+  const outboxPath = getOutboxSubmissionPath(filePath, record.submissionId);
+  await mkdir(dirname(outboxPath), { recursive: true });
+  for (const entry of [record, other]) {
+    await writeFile(getOutboxSubmissionPath(filePath, entry.submissionId), JSON.stringify({ ...entry, schemaVersion: 1 }));
+  }
+  const client = await startClient();
+  const latest = content(await client.callTool({ name: "get_submission", arguments: { filePath } }));
+  assert.equal(latest.submissionId, record.submissionId);
+  const wrongDocument = content(await client.callTool({
+    name: "get_submission", arguments: { filePath, submissionId: other.submissionId },
+  }));
+  assert.equal(wrongDocument.status, "no_submission");
+  await assert.rejects(access(sidecarPath), { code: "ENOENT" });
+});
+
+test("优先读取桥接已冻结的正式提交", { timeout: 5_000 }, async (t) => {
+  const { filePath, discoveryPath, sidecarPath, startClient } = await fixture(t);
+  const record = formalSubmission(filePath, 1);
+  const bridge = await startMockBridge(filePath, discoveryPath, {
+    initialReview: { ...humanDraft(filePath), submissions: [record], latestSubmissionId: record.submissionId },
+  });
+  t.after(() => bridge.close());
+  const client = await startClient();
+  const output = content(await client.callTool({ name: "get_submission", arguments: { filePath } }));
+  assert.equal(output.source, "bridge");
+  assert.deepEqual(output.submission, record.submission);
+  await assert.rejects(access(sidecarPath), { code: "ENOENT" });
+});
+
+test("start_review 默认先推后打开并立即返回，同一 requestId 重试不重复写入", { timeout: 5_000 }, async (t) => {
+  const { filePath, discoveryPath, sidecarPath, startClient } = await fixture(t);
+  const requestId = "start-online-1";
+  let opens = 0;
+  const bridge = await startMockBridge(filePath, discoveryPath, {
+    onOpen(request, _response, review) {
+      opens++;
+      assert.equal(request.waitId, undefined);
+      assert.deepEqual(review.processedRequestIds, [requestId]);
+      assert.deepEqual(review.activeItems, suggestions.items);
+    },
+  });
+  t.after(() => bridge.close());
+  const client = await startClient();
+  for (const waitOption of [{}, { waitForUser: false }]) {
+    const output = content(await client.callTool({
+      name: "start_review", arguments: { filePath, requestId, ...suggestions, ...waitOption },
+    }, CallToolResultSchema, { timeout: 1_000 }));
+    assert.equal(output.status, "opened");
+    assert.equal(output.queued, false);
+    assert.equal(output.requestId, requestId);
+    assert.equal(output.sessionId, "session-1");
+    assert.equal(output.roundId, "round-v2");
+    assert.equal(output.versionId, "v2");
+  }
+  assert.equal(opens, 2);
+  const saved = JSON.parse(await readFile(sidecarPath, "utf8")) as ReviewDocumentFile;
+  assert.deepEqual(saved.versions.map(({ id }) => id), ["v1", "v2"]);
+});
+
+test("旧打开入口可一步推送并打开，缺省 requestId 自动生成", { timeout: 5_000 }, async (t) => {
+  const { filePath, discoveryPath, startClient } = await fixture(t);
+  const bridge = await startMockBridge(filePath, discoveryPath, {
+    onOpen(request, _response, review) {
+      assert.ok(request.waitId);
+      assert.equal(review.currentVersionId, "v2");
+      assert.deepEqual(review.activeItems, suggestions.items);
+    },
+  });
+  t.after(() => bridge.close());
+  const client = await startClient();
+  const output = content(await client.callTool({
+    name: "open_review_session", arguments: { filePath, waitForUser: false, ...suggestions },
+  }));
+  assert.equal(output.status, "opened");
+  assert.match(String(output.requestId), /^[a-f0-9-]{36}$/);
+});
+
+test("离线 start_review 原子投递标准 inbox，同一请求重试保留第一次内容", { timeout: 5_000 }, async (t) => {
+  const { filePath, sidecarPath, startClient } = await fixture(t);
+  const client = await startClient();
+  const requestId = "start-offline-1";
+  const inboxPath = getInboxRequestPath(filePath, requestId);
+  const start = async (summary: string) => content(await client.callTool({
+    name: "start_review", arguments: { filePath, ...suggestions, requestId, summary },
+  }));
+  const output = await start(suggestions.summary);
+  assert.equal(output.status, "queued");
+  assert.equal(output.queued, true);
+  assert.equal(output.inboxPath, inboxPath);
+  const raw = await readFile(inboxPath, "utf8");
+  const validated = validateInboxRequest(JSON.parse(raw));
+  assert.ok(validated.ok);
+  assert.deepEqual(validated.request, {
+    schemaVersion: 1, documentPath: filePath, requestId, baseVersionId: "v1",
+    baseMarkdownHash: hashMarkdown(markdown), createdAt: validated.request.createdAt, ...suggestions,
+  });
+  assert.equal((await start("重试不得覆盖")).status, "queued");
+  assert.equal(await readFile(inboxPath, "utf8"), raw);
+  assert.deepEqual(await readdir(getAidocInboxDir(filePath)), [requestId + ".json"]);
+  await assert.rejects(access(sidecarPath), { code: "ENOENT" });
+  assert.equal(await readFile(filePath, "utf8"), markdown);
 });
 
 test("默认等待提交，发送递增心跳并只处理匹配的文件与 waitId", { timeout: 5_000 }, async (t) => {
@@ -236,16 +423,9 @@ for (const status of ["timeout", "disconnected"] as const) {
   });
 }
 
-test("桥接缺失时读取初始状态并创建伴生版本，已保存的草稿归档到上一版", { timeout: 5_000 }, async (t) => {
+test("离线旧推送接口创建伴生版本，并将已保存草稿归档到上一版", { timeout: 5_000 }, async (t) => {
   const { filePath, sidecarPath, startClient } = await fixture(t);
   const client = await startClient();
-  const initial = content(await client.callTool({ name: "get_review_state", arguments: { filePath } }));
-  assert.equal(initial.source, "sidecar");
-  const initialReview = initial.review as ReviewDocumentFile;
-  assert.equal(initialReview.currentVersionId, "v1");
-  assert.equal(initialReview.versions[0]?.markdown, markdown);
-  await assert.rejects(access(sidecarPath), { code: "ENOENT" });
-
   const first = content(await client.callTool({ name: "push_ai_suggestions", arguments: { filePath, ...suggestions } }));
   assert.equal(first.source, "sidecar");
   assert.equal(first.versionId, "v2");
@@ -298,6 +478,34 @@ test("桌面启动命令公布桥接地址后，MCP 继续打开文档", { timeo
   const response = await client.callTool({ name: "open_review_session", arguments: { filePath, waitForUser: false } });
   assert.equal(content(response).status, "opened");
   assert.equal(await readFile(discoveryPath, "utf8"), await readFile(staged, "utf8"));
+});
+
+test("start_review 先投递，再尝试启动桌面端并打开原稿", { timeout: 5_000 }, async (t) => {
+  const { directory, filePath, sidecarPath, startClient } = await fixture(t);
+  const staged = join(directory, "staged-bridge.json");
+  const requestId = "startup-request";
+  const inboxPath = getInboxRequestPath(filePath, requestId);
+  const bridge = await startMockBridge(filePath, staged, {
+    async onOpen(_request, _response, review) {
+      assert.equal(review.currentVersionId, "v1", "重连后仍由桌面端消费 inbox");
+      const input = validateInboxRequest(JSON.parse(await readFile(inboxPath, "utf8")));
+      assert.ok(input.ok);
+      assert.equal(input.request.requestId, requestId);
+    },
+  });
+  t.after(() => bridge.close());
+  const client = await startClient({
+    AIDOC_TEST_BRIDGE_STAGED: staged,
+    AIDOC_TEST_INBOX_PATH: inboxPath,
+    AIDOC_DESKTOP_LAUNCH_CMD: "node -e \"const fs = require('node:fs'); fs.accessSync(process.env.AIDOC_TEST_INBOX_PATH); fs.copyFileSync(process.env.AIDOC_TEST_BRIDGE_STAGED, process.env.AIDOC_BRIDGE_PATH)\"",
+  });
+  const output = content(await client.callTool({
+    name: "start_review", arguments: { filePath, requestId, ...suggestions },
+  }));
+  assert.equal(output.status, "opened");
+  assert.equal(output.queued, true);
+  assert.equal(output.source, "bridge");
+  await assert.rejects(access(sidecarPath), { code: "ENOENT" });
 });
 
 test("离线遇到无效伴生 JSON 时保留已有内容", { timeout: 5_000 }, async (t) => {

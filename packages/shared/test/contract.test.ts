@@ -10,7 +10,9 @@ import {
   BRIDGE_ROUTES,
   createInitialReviewFile,
   createQuoteAnchor,
+  createSubmissionRecord,
   getBridgeDiscoveryPath,
+  hashMarkdown,
   pushVersionSnapshot,
   summarizeHumanSubmission,
 } from "../src/index.js";
@@ -113,4 +115,34 @@ test("伴生 JSON Schema 接受真实快照，拒绝错误字段和枚举值", (
   equal(validate({ ...snapshot, activeGroups: [{ ...request.groups[0], color: "green" }] }), false);
   equal(validate({ ...snapshot, activeItems: [{ ...request.items[0], kind: "replace" }] }), false);
   equal(validate({ ...snapshot, activeGroups: [{ ...request.groups[0], colorToken: "orange" }] }), false);
+});
+
+test("伴生 JSON Schema 兼容 v1 原文件及可选的正式提交历史", () => {
+  const schema = JSON.parse(readFileSync(new URL("../review-document.schema.json", import.meta.url), "utf8"));
+  const validate = new Ajv2020({ allErrors: true }).compile(schema);
+  const legacy = createInitialReviewFile("/文稿.md", "基准原文");
+  const submission = createSubmissionRecord({
+    submissionId: "submission-1",
+    sessionId: "session-1",
+    roundId: "round-1",
+    documentPath: legacy.documentPath,
+    baseVersionId: legacy.currentVersionId,
+    baseMarkdownHash: hashMarkdown("基准原文"),
+    submittedAt: legacy.updatedAt,
+    submission: summarizeHumanSubmission(legacy),
+  });
+  const review = {
+    ...legacy,
+    sessionId: submission.sessionId,
+    activeRoundId: submission.roundId,
+    processedRequestIds: ["req-1"],
+    submissions: [submission],
+    latestSubmissionId: submission.submissionId,
+  };
+
+  ok(validate(legacy), JSON.stringify(validate.errors));
+  ok(validate(JSON.parse(JSON.stringify(review))), JSON.stringify(validate.errors));
+  equal(validate({ ...review, processedRequestIds: ["req-1", "req-1"] }), false);
+  equal(validate({ ...review, submissions: [{ ...submission, baseMarkdownHash: "bad" }] }), false);
+  equal(validate({ ...review, submissions: [{ ...submission, submission: { markdown: "缺少字段" } }] }), false);
 });

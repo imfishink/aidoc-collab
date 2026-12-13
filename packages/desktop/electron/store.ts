@@ -5,10 +5,11 @@ import { createRequire } from "node:module";
 import { dirname, extname, isAbsolute } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import {
-  applyAcceptedRevisions, createInitialReviewFile, createQuoteAnchor, getReviewSidecarPath,
-  pushVersionSnapshot, resolveQuoteAnchor,
+  applyAcceptedRevisions, createInitialReviewFile, createQuoteAnchor, createSubmissionRecord,
+  getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown, isChannelId, pushVersionSnapshot, resolveQuoteAnchor,
+  summarizeHumanSubmission, validateInboxRequest,
 } from "@aidoc-collab/shared";
-import type { ReviewDocumentFile, RevisionItem, VersionSnapshot } from "@aidoc-collab/shared";
+import type { OutboxHumanSubmission, ReviewDocumentFile, RevisionItem, VersionSnapshot } from "@aidoc-collab/shared";
 import type { DraftRequest, ReviewDecision } from "./api.js";
 
 const require = createRequire(import.meta.url);
@@ -120,16 +121,13 @@ export async function saveReview(review: ReviewDocumentFile) {
   await atomicWrite(getReviewSidecarPath(review.documentPath), JSON.stringify(review, null, 2) + "\n");
 }
 
-export async function loadReview(path: string) {
-  const markdown = await readFile(path, "utf8");
+async function readSidecar(path: string): Promise<ReviewDocumentFile | undefined> {
   let raw: string;
   try {
     raw = await readFile(getReviewSidecarPath(path), "utf8");
   } catch (error) {
-    if (!errno(error, "ENOENT")) throw error;
-    const review = createInitialReviewFile(path, markdown);
-    await saveReview(review);
-    return review;
+    if (errno(error, "ENOENT")) return undefined;
+    throw error;
   }
   let parsed: unknown;
   try {
@@ -138,36 +136,99 @@ export async function loadReview(path: string) {
     throw new RequestError("伴生 JSON 无法解析", 409);
   }
   verify(parsed);
-  const review = { ...parsed, documentPath: path };
-  if (versionOf(review).markdown === markdown) return review;
+  return { ...parsed, documentPath: path };
+}
 
-  const updated = pushVersionSnapshot(archiveActive(review), {
+export async function readReviewReadOnly(path: string): Promise<ReviewDocumentFile> {
+  return await readSidecar(path) ?? createInitialReviewFile(path, await readFile(path, "utf8"));
+}
+
+export async function loadReviewForEdit(path: string): Promise<ReviewDocumentFile> {
+  const markdown = await readFile(path, "utf8");
+  const stored = await readSidecar(path);
+  const review = stored ?? createInitialReviewFile(path, markdown);
+  const updated = versionOf(review).markdown === markdown ? review : pushVersionSnapshot(archiveActive(review), {
     author: "human", markdown, summary: "同步外部原稿",
     groups: review.activeGroups, items: review.activeItems,
   });
-  await saveReview(updated);
-  return updated;
+  if (stored && updated === stored && stored.sessionId && stored.activeRoundId) return stored;
+  const editable = {
+    ...updated,
+    sessionId: updated.sessionId ?? randomUUID(),
+    activeRoundId: updated.activeRoundId ?? randomUUID(),
+  };
+  await saveReview(editable);
+  return editable;
 }
 
 export function requireRevision(review: ReviewDocumentFile, updatedAt: string) {
   if (updatedAt !== review.updatedAt) throw new RequestError("文档已有更新，请先打开最新版本", 409);
 }
 
-export async function pushAi(
+function aiSnapshot(
   review: ReviewDocumentFile,
   incoming: Pick<DraftRequest, "groups" | "items">,
-  summary = "AI 修订建议",
+  summary: string,
+  requestId?: string,
 ) {
+  const snapshot = pushVersionSnapshot(archiveActive(review), {
+    author: "ai", markdown: versionOf(review).markdown, summary, ...incoming,
+  });
+  return {
+    ...snapshot,
+    activeRoundId: randomUUID(),
+    updatedAt: new Date(Math.max(Date.now(), Date.parse(review.updatedAt) + 1)).toISOString(),
+    ...(requestId === undefined ? {} : { processedRequestIds: [...(review.processedRequestIds ?? []), requestId] }),
+  };
+}
+
+function requireAi(incoming: Pick<DraftRequest, "groups" | "items">) {
   if (!Array.isArray(incoming.groups) || !Array.isArray(incoming.items)
     || incoming.groups.some((group) => group?.author !== "ai")
     || incoming.items.some((item) => item?.author !== "ai")) {
     throw new RequestError("AI 修订须使用 AI 原因与修订项");
   }
-  const updated = pushVersionSnapshot(archiveActive(review), {
-    author: "ai", markdown: versionOf(review).markdown, summary, ...incoming,
-  });
+}
+
+export async function pushAi(
+  path: string,
+  incoming: Pick<DraftRequest, "groups" | "items">,
+  summary = "AI 修订建议",
+  requestId?: string,
+) {
+  if (requestId !== undefined) {
+    if (!isChannelId(requestId)) throw new RequestError("无效的请求 ID");
+    // 在会同步外部原稿的编辑加载前检查重放，确保重复请求不写入任何版本。
+    const stored = await readSidecar(path);
+    if (stored?.processedRequestIds?.includes(requestId)) return { review: stored, applied: false };
+  }
+  requireAi(incoming);
+  const review = aiSnapshot(await loadReviewForEdit(path), incoming, summary, requestId);
+  await saveReview(review);
+  return { review, applied: true };
+}
+
+export async function consumeInboxRequest(path: string, value: unknown) {
+  const markdown = await readFile(path, "utf8");
+  const review = await readSidecar(path) ?? createInitialReviewFile(path, markdown);
+  const validation = validateInboxRequest(value, review, markdown);
+  if (!validation.ok) return validation;
+
+  // 即使旧客户端未提供基准哈希，外部原稿有变化时也先保留当前草稿。
+  if (versionOf(review).markdown !== markdown) {
+    return { ok: false as const, code: "version-conflict" as const, error: "原稿已在外部变更" };
+  }
+  const { request } = validation;
+  requireAi(request);
+  const updated = {
+    ...aiSnapshot(review, {
+      groups: [...request.groups, ...review.activeGroups.filter(({ author }) => author === "human")],
+      items: [...request.items, ...review.activeItems.filter(({ author }) => author === "human")],
+    }, request.summary ?? "AI 修订建议", request.requestId),
+    sessionId: review.sessionId ?? randomUUID(),
+  };
   await saveReview(updated);
-  return updated;
+  return { ok: true as const, review: updated };
 }
 
 export function humanDraft(review: ReviewDocumentFile, incoming: Pick<DraftRequest, "groups" | "items">) {
@@ -181,6 +242,45 @@ export function humanDraft(review: ReviewDocumentFile, incoming: Pick<DraftReque
     groups: [...review.activeGroups.filter(({ author }) => author === "ai"), ...incoming.groups],
     items: [...review.activeItems.filter(({ author }) => author === "ai"), ...incoming.items],
   });
+}
+
+export async function submitHuman(
+  previous: ReviewDocumentFile,
+  incoming: Pick<DraftRequest, "groups" | "items">,
+  note?: string,
+) {
+  const draft = humanDraft(previous, incoming);
+  const base = versionOf(draft);
+  const record = createSubmissionRecord({
+    submissionId: randomUUID(),
+    sessionId: draft.sessionId ?? randomUUID(),
+    roundId: draft.activeRoundId ?? randomUUID(),
+    documentPath: draft.documentPath,
+    baseVersionId: base.id,
+    baseMarkdownHash: hashMarkdown(base.markdown),
+    submittedAt: draft.updatedAt,
+    ...(note === undefined ? {} : { note }),
+    submission: summarizeHumanSubmission(draft),
+  });
+  const review = {
+    ...draft,
+    sessionId: record.sessionId,
+    activeRoundId: record.roundId,
+    submissions: [...(draft.submissions ?? []), record],
+    latestSubmissionId: record.submissionId,
+  };
+  verify(review);
+  const outboxPath = getOutboxSubmissionPath(draft.documentPath, record.submissionId);
+  const outbox: OutboxHumanSubmission = { schemaVersion: 1, ...record };
+  await mkdir(dirname(outboxPath), { mode: 0o700, recursive: true });
+  await atomicWrite(outboxPath, JSON.stringify(outbox, null, 2) + "\n", 0o600);
+  try {
+    await saveReview(review);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new RequestError(`提交已保存至 ${outboxPath}。审阅记录更新失败（${reason}），可手动回会话继续。`, 500);
+  }
+  return { review, record, outboxPath };
 }
 
 function reanchor(markdown: string, updatedMarkdown: string, item: RevisionItem, applied: RevisionItem[]) {

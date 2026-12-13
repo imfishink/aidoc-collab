@@ -8,11 +8,12 @@ import {
   Check, ChevronDown, ChevronRight, Eye, FileText, FolderOpen, GitBranch, MessageSquare,
   PenLine, Send, Sparkles, Unplug,
 } from "lucide-react";
-import type { DesktopApi, DesktopSession, DraftRequest } from "../electron/api";
+import type { DesktopApi, DesktopSession, DesktopSubmission, DraftRequest } from "../electron/api";
 import { demoSession } from "./demo";
 import { DocEditor, itemTarget } from "./DocEditor";
 import { humanWorking, scanChanges } from "./revisions";
 import type { Range } from "./revisions";
+import { T3Binding } from "./T3Binding";
 
 declare global {
   interface Window { aidoc?: DesktopApi }
@@ -43,6 +44,18 @@ function tint(color: string): CSSProperties {
   return { "--reason-color": color } as CSSProperties;
 }
 
+function submissionStatus({ delivery }: DesktopSubmission, connected: boolean) {
+  switch (delivery.status) {
+    case "sent": return "已保存至 outbox，并通知 T3 原会话";
+    case "answered": return "已保存至 outbox，T3 原会话已答复";
+    case "queued": return "已保存至 outbox，T3 通知已进入队列";
+    case "unbound": return connected ? "已保存至 outbox，并提交给原 AI 会话" : "已保存至 outbox（未绑定 T3）";
+    case "disabled": return "已保存至 outbox（T3 自动通知已关闭）";
+    case "uncertain": return `已保存至 outbox。T3 回传待确认（${delivery.reason}），可手动回会话继续。`;
+    case "failed": return `已保存至 outbox。T3 回传未送达（${delivery.reason}），可手动回会话继续。`;
+  }
+}
+
 function App() {
   const [session, setSession] = useState(initial);
   const [draft, setDraft] = useState(() => humanOnly(initial));
@@ -57,6 +70,8 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [boundPath, setBoundPath] = useState("");
+  const [notes, setNotes] = useState<Record<string, string>>({});
   const sessionRef = useRef(initial);
   const fileStates = useRef(new Map<string, DesktopSession>());
   const pending = useRef(new Map<string, Draft>());
@@ -147,8 +162,7 @@ function App() {
     if (!api) { setFeedback("请在桌面应用中打开本地文件"); return; }
     try {
       if (session) await flush(session.review.documentPath);
-      const next = await api.openFile();
-      if (next) activate(next);
+      await api.openFile();
     } catch (error) { showError(error); }
   }
 
@@ -274,6 +288,7 @@ function App() {
     const path = session.review.documentPath;
     setBusy(true);
     setFeedback("");
+    const note = notes[path]?.trim();
     try {
       await flush(path);
       const current = sessionRef.current;
@@ -282,14 +297,17 @@ function App() {
         const next = { ...current };
         delete next.waitId;
         storeSession(next);
+        setStatus(current.waitId ? "已提交给原 AI 会话" : "演示修订已保存");
       } else if (api) {
-        const next = await api.submit({
-          filePath: path, updatedAt: current.review.updatedAt, groups: draft.groups, items: draft.items,
+        setStatus("正在提交…");
+        const result = await api.submit({
+          filePath: path, updatedAt: current.review.updatedAt, ...humanOnly(current),
           ...(current.waitId ? { waitId: current.waitId } : {}),
+          ...(note ? { note } : {}),
         });
-        storeSession(next);
+        setNotes((notes) => ({ ...notes, [path]: "" }));
+        if (sessionRef.current?.review.documentPath === path) setStatus(submissionStatus(result, !!current.waitId));
       }
-      setStatus(current.waitId ? "已提交给原 AI 会话" : "修订已保存到伴生文件");
     } catch (error) { showError(error); }
     finally { setBusy(false); }
   }
@@ -298,6 +316,9 @@ function App() {
   const availableAi = review?.activeItems.some(({ author, status }) => author === "ai" && status === "pending");
   const canSwitchMode = historical ? snapshotHasAi && snapshotHasHuman : availableAi;
   const title = session?.title ?? (review ? fileName(review.documentPath) : undefined);
+  const realPath = review && review.documentPath !== initial?.review.documentPath ? review.documentPath : undefined;
+  const bound = realPath !== undefined && realPath === boundPath;
+  const inboxConflicts = session?.inboxConflicts ?? 0;
   const connectionLabel = session?.waitId ? "AI 会话已连接" : "离线模式";
   const currentLabel = currentVersion?.author === "ai" && review
     ? (review.versions.at(-2)?.label ?? "v1") + " → " + currentVersion.label + "（AI 建议）"
@@ -318,7 +339,7 @@ function App() {
       onChange={(event) => changeDraft({ ...draft, items: draft.items.map((candidate) => candidate.id === item.id ? { ...candidate, note: event.target.value } : candidate) })} />}
   </div>;
 
-  return <main className="app">
+  return <main className={"app" + (inboxConflicts ? " has-inbox-conflict" : "")}>
     <header className={"title-bar" + (query.get("platform") === "darwin" ? " mac" : "")}>
       <span className="app-symbol"><FileText size={15} strokeWidth={2} /></span>
       <span>AI协作文档</span>
@@ -328,7 +349,7 @@ function App() {
         <FileText size={18} /><span>{title ?? "打开 Markdown"}</span><ChevronDown size={15} />
       </button>
       <span className="toolbar-separator" />
-      <label className="control select-control">
+      <label className="control select-control version-control">
         <GitBranch size={16} />
         <select value={versionId} aria-label="版本历史" disabled={!review} onChange={(event) => {
           setVersionId(event.target.value);
@@ -356,6 +377,8 @@ function App() {
       </button>
       <div className="toolbar-spacer" />
       <span className={"connection" + (session?.waitId ? " connected" : "")}><i />{connectionLabel}</span>
+      {api && realPath && <T3Binding key={realPath} api={api} filePath={realPath}
+        onBindingChange={(enabled) => setBoundPath((old) => enabled ? realPath : old === realPath ? "" : old)} />}
       {canSwitchMode && <button className="control switch-mode" type="button" onClick={() => {
         const next = displayMode === "ai" ? "human" : "ai";
         if (historical) setHistoryMode(next);
@@ -369,9 +392,12 @@ function App() {
       {session && <button type="button" className="primary main-action" disabled={busy || historical || !shown.length}
         onClick={() => void (displayMode === "ai" ? decide(aiItems.map(({ id }) => id), "accepted") : submit())}>
         {displayMode === "ai" ? <Check size={17} /> : <Send size={15} />}
-        {displayMode === "ai" ? "全部采纳" : session.waitId ? "提交给 AI (" + humanItems.length + ")" : "保存修订 (" + humanItems.length + ")"}
+        {displayMode === "ai" ? "全部采纳" : "提交给 AI (" + humanItems.length + ")"}
       </button>}
     </div>
+    {inboxConflicts > 0 && <div className="inbox-conflict" role="status">
+      {inboxConflicts} 条 AI 建议与当前文档版本不一致。草稿已保留，可请 AI 基于当前版本重新提交。
+    </div>}
     {session ? <div className="workspace">
       <DocEditor key={review!.documentPath} base={base} markdown={clean ? cleanMarkdown : humanView?.markdown ?? base}
         items={clean ? [] : shown} groups={groups} humanRanges={humanView?.ranges}
@@ -447,10 +473,13 @@ function App() {
             {!humanItems.length && <p className="empty-reasons">{historical ? "本版没有人工修订。" : "直接改字，或划选文字添加批注。"}</p>}
           </>}
         </div>
+        {displayMode === "human" && !historical && realPath && humanItems.length > 0 &&
+          <input className="submission-note" aria-label="给 AI 留言" placeholder="给 AI 留言（选填）" value={notes[realPath] ?? ""}
+            disabled={busy} onChange={(event) => setNotes({ ...notes, [realPath]: event.target.value })} />}
         {displayMode === "human" && !historical && <div className="panel-footer">
           <button type="button" className="secondary" disabled={checked.length < 2 || busy} onClick={merge}>合并为同一理由{checked.length ? " (" + checked.length + ")" : ""}</button>
           <button type="button" className="secondary submit-panel" disabled={!humanItems.length || busy} onClick={() => void submit()}>
-            <Send size={15} />{session.waitId ? "提交给原会话" : "保存到本地"}
+            <Send size={15} />{session.waitId || bound ? "提交给原会话" : "提交到 outbox"}
           </button>
         </div>}
       </aside>

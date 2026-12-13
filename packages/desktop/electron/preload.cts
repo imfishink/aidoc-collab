@@ -8,6 +8,8 @@ const api: DesktopApi = {
   saveDraft: (request) => ipcRenderer.invoke("document:save-draft", request),
   decide: (request) => ipcRenderer.invoke("document:decide", request),
   submit: (request) => ipcRenderer.invoke("document:submit", request),
+  getBinding: (filePath) => ipcRenderer.invoke("t3:binding", filePath),
+  saveBinding: (filePath, input) => ipcRenderer.invoke("t3:save-binding", filePath, input),
   onChange(listener) {
     const callback = (_event: Electron.IpcRendererEvent, payload: DesktopEvent) => listener(payload);
     ipcRenderer.on("document:changed", callback);

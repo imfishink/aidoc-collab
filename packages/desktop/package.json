@@ -7,7 +7,8 @@
   "scripts": {
     "build": "vite build && tsc -p tsconfig.electron.json",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.electron.json --noEmit",
-    "test": "node scripts/verify.mjs",
+    "test": "npm run test:unit && node scripts/verify.mjs",
+    "test:unit": "node --import tsx --test test/*.test.mjs",
     "start": "node scripts/start.mjs",
     "dev": "vite"
   },
