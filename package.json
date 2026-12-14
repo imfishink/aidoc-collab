@@ -18,6 +18,7 @@
     "test:e2e": "node scripts/e2e-verify.mjs",
     "verify:skill-mcp": "node scripts/verify-skill-and-mcp.mjs",
     "eval:agents:dry": "node scripts/eval-skill-agents.mjs --agent all --dry-run",
+    "eval:codex:local": "node scripts/eval-skill-agents.mjs --agent codex --codex-auth subscription",
     "start": "npm run start --workspace @aidoc-collab/desktop --"
   },
   "devDependencies": {

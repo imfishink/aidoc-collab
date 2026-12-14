@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createWriteStream, existsSync } from "node:fs";
-import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -70,6 +70,7 @@ const configs = {
     secrets: ["CODEX_API_KEY", "OPENAI_API_KEY"],
     args: [
       "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--trust", "--sandbox", "workspace-write",
+      "--config", 'approval_policy="never"',
       "-c", "project_root_markers=[]", "-c", "shell_environment_policy.ignore_default_excludes=false",
       ...(windows ? ["-c", 'windows.sandbox="unelevated"'] : []), "-",
     ],
@@ -88,8 +89,7 @@ const configs = {
   },
 };
 
-async function fixture(agent, test) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "aidoc-agent-")));
+async function fixture(root, agent, test) {
   const dirs = Object.fromEntries(["project", "home", "codex", "claude", "tmp"].map((name) => [name, join(root, name)]));
   await Promise.all(Object.values(dirs).map((path) => mkdir(path)));
   const { project } = dirs;
@@ -152,6 +152,19 @@ async function findCli(agent) {
         if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error.code)) throw error;
       }
     }
+  }
+}
+
+async function subscriptionAuth() {
+  try {
+    const bytes = await readFile(join(homedir(), ".codex", "auth.json"));
+    const auth = JSON.parse(bytes.toString("utf8"));
+    if ((auth.auth_mode === "chatgpt" || auth.auth_mode === undefined)
+      && typeof auth.tokens?.access_token === "string" && auth.tokens.access_token) {
+      return bytes;
+    }
+  } catch {
+    // 读取或解析错误可能包含凭据片段，只向调用方返回是否可用。
   }
 }
 
@@ -219,6 +232,7 @@ async function grade(agent, test, setup, events) {
   assert.equal((await entries(setup.open)).length, 0, "生成了未要求的打开请求");
   if (!test.targets) {
     assert.equal(paths.length, 0, "普通任务触发了收件箱写入");
+    await assert.rejects(lstat(join(setup.dirs.project, ".aidoc")), { code: "ENOENT" }, "普通任务创建了 .aidoc");
     assert.equal(usedSkill, false, "普通任务触发了 Skill");
     assert.equal(trace.answer?.trim(), "6", "普通任务的字数结果应为 6");
     return;
@@ -287,17 +301,20 @@ async function dryRun(agent, test, setup, tracePath) {
   const events = sampleEvents(agent, test);
   await writeFile(tracePath, events.map((event) => JSON.stringify(event) + "\n").join(""));
   const parsed = await parseTrace(tracePath);
-  await mkdir(setup.inbox, { recursive: true });
   const requestId = randomUUID();
   const path = join(setup.inbox, requestId + ".json");
 
   if (!test.targets) {
     await grade(agent, test, setup, parsed);
     await assert.rejects(grade(agent, test, setup, sampleEvents(agent, cases[0])), /普通任务触发了 Skill/u);
+    await mkdir(dirname(setup.inbox));
+    await assert.rejects(grade(agent, test, setup, parsed), /普通任务创建了 .aidoc/u);
+    await mkdir(setup.inbox);
     await writeFile(path, "{}");
     await assert.rejects(grade(agent, test, setup, parsed), /普通任务触发了收件箱写入/u);
     return;
   }
+  await mkdir(setup.inbox, { recursive: true });
   const sample = {
     schemaVersion: 1, requestId, documentPath: setup.filePath, baseMarkdownHash: hash, groups: [], createdAt,
     items: test.targets.map((text, index) => {
@@ -348,7 +365,8 @@ async function* redactKey(chunks, key) {
   yield pending;
 }
 
-async function runAgent(cli, agent, test, setup, key, tracePath, stderrPath) {
+async function runAgent(cli, agent, test, setup, key, tracePath, stderrPath, signal) {
+  signal.throwIfAborted();
   const environment = isolatedEnv(agent, setup, key);
   const child = crossSpawn(cli, configs[agent].args, {
     cwd: setup.dirs.project, env: environment, windowsHide: true, detached: !windows,
@@ -357,7 +375,8 @@ async function runAgent(cli, agent, test, setup, key, tracePath, stderrPath) {
     child.once("error", (error) => done({ error }));
     child.once("close", (code, signal) => done({ code, signal }));
   });
-  const record = (stream, path) => pipeline(stream.setEncoding("utf8"), (chunks) => redactKey(chunks, key), createWriteStream(path));
+  const record = (stream, path) => pipeline(stream.setEncoding("utf8"),
+    (chunks) => key ? redactKey(chunks, key) : chunks, createWriteStream(path, { mode: 0o600 }));
   child.stdin.on("error", () => {});
   const prompt = agent === "codex" && test.followup ? "$aidoc-collab\n" + test.prompt : test.prompt;
   child.stdin.end(prompt + "\n", "utf8");
@@ -380,61 +399,101 @@ async function runAgent(cli, agent, test, setup, key, tracePath, stderrPath) {
     timedOut = true;
     stop();
   }, 180_000);
+  signal.addEventListener("abort", stop, { once: true });
   try {
-    const [outcome] = await Promise.all([
+    const [outcome, stdout, stderr] = await Promise.allSettled([
       closed, record(child.stdout, tracePath), record(child.stderr, stderrPath),
     ]);
+    signal.throwIfAborted();
     assert.ok(!timedOut, "Agent 运行超时（180 秒）");
-    if (outcome.error) throw outcome.error;
-    assert.equal(outcome.code, 0, "Agent 退出码 " + outcome.code + (outcome.signal ? "，信号 " + outcome.signal : ""));
+    if (outcome.value.error) throw outcome.value.error;
+    for (const result of [stdout, stderr]) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    const { code, signal: exitSignal } = outcome.value;
+    assert.equal(code, 0, "Agent 退出码 " + code + (exitSignal ? "，信号 " + exitSignal : ""));
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) stop();
     await closed;
     throw error;
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
   }
   await grade(agent, test, setup, await parseTrace(tracePath));
 }
 
-async function main() {
+async function main(signal) {
   const { values } = parseArgs({
     options: {
       agent: { type: "string", default: "all" }, "dry-run": { type: "boolean" },
+      "codex-auth": { type: "string", default: "api" },
       "summary-file": { type: "string" }, "artifacts-dir": { type: "string" }, "require-keys": { type: "boolean" },
     },
   });
   assert.ok(["all", "codex", "claude"].includes(values.agent), "--agent 必须是 codex、claude 或 all");
+  const authMode = values["codex-auth"];
+  assert.ok(["api", "subscription", "auto"].includes(authMode), "--codex-auth 必须是 api、subscription 或 auto");
   const selected = values.agent === "all" ? Object.keys(configs) : [values.agent];
   const artifacts = values["artifacts-dir"] ? resolve(values["artifacts-dir"]) : await mkdtemp(join(tmpdir(), "aidoc-agent-report-"));
   await mkdir(artifacts, { recursive: true });
   const results = [];
   for (const agent of selected) {
+    signal.throwIfAborted();
     const config = configs[agent];
-    const key = values["dry-run"] ? undefined : config.secrets.map(envValue).find((value) => value?.trim());
+    const subscriptionOnly = agent === "codex" && authMode === "subscription";
+    const key = values["dry-run"] || subscriptionOnly ? undefined : config.secrets.map(envValue).find((value) => value?.trim());
+    let auth = !values["dry-run"] && agent === "codex" && !key && authMode !== "api"
+      ? await subscriptionAuth() : undefined;
     const cli = values["dry-run"] ? undefined : await findCli(agent);
-    if (!values["dry-run"] && (!key || !cli)) {
-      const missing = [!key && "需要 Secret " + config.secrets.join(" 或 "), !cli && "需要 CLI " + config.package].filter(Boolean);
-      results.push({ agent, id: "全部用例", status: "SKIPPED", detail: missing.join("；") });
-      console.log(agent + " SKIPPED " + missing.join("；"));
+    if (!values["dry-run"] && ((!key && !auth) || !cli)) {
+      const loginHint = "需要已登录订阅账号的 ~/.codex/auth.json";
+      const keyHint = "需要 Secret " + config.secrets.join(" 或 ");
+      const authHint = subscriptionOnly ? loginHint : agent === "codex" && authMode === "auto"
+        ? keyHint + "，或使用本机订阅凭据" : keyHint;
+      const missing = [!key && !auth && authHint, !cli && "需要 CLI " + config.package].filter(Boolean);
+      const status = subscriptionOnly ? "FAIL" : "SKIPPED";
+      results.push({ agent, id: "全部用例", status, detail: missing.join("；") });
+      console.log(agent + " " + status + " " + missing.join("；"));
       continue;
     }
 
     for (const test of cases) {
+      signal.throwIfAborted();
       const tracePath = join(artifacts, agent + "-" + test.id + ".jsonl");
       const stderrPath = join(artifacts, agent + "-" + test.id + ".stderr.log");
       let status = "PASS";
       let detail = values["dry-run"] ? "隔离夹具与判定器自测" : "真实 CLI 轨迹和协议产物通过";
+      let root;
       try {
-        const setup = await fixture(agent, test);
+        root = await mkdtemp(join(tmpdir(), "aidoc-agent-"));
+        const setup = await fixture(await realpath(root), agent, test);
         if (values["dry-run"]) await dryRun(agent, test, setup, tracePath);
-        else await runAgent(cli, agent, test, setup, key, tracePath, stderrPath);
+        else if (auth) {
+          const authPath = join(setup.dirs.codex, "auth.json");
+          await writeFile(authPath, auth, { mode: 0o600, flag: "wx" });
+          // 订阅模式的原始轨迹与日志只在临时目录内用于判定。
+          try {
+            await runAgent(cli, agent, test, setup, undefined,
+              join(root, "trace.jsonl"), join(root, "stderr.log"), signal);
+          } finally {
+            // CLI 可能刷新临时登录。下一条用例接续凭据，但保留独立配置与会话。
+            auth = await readFile(authPath).catch(() => auth);
+          }
+        } else await runAgent(cli, agent, test, setup, key, tracePath, stderrPath, signal);
       } catch (error) {
         status = "FAIL";
-        // 不把 Agent 的 stdout/stderr 或凭据写进 Actions 的汇总页。
-        detail = String(error.message).replace(/[\r\n]+/gu, " ").slice(0, 300);
-        if (key) detail = detail.replaceAll(key, "[已遮蔽]");
+        if (auth) {
+          detail = "订阅态 CLI 执行或协议断言失败，原始日志未导出";
+        } else {
+          detail = String(error.message).replace(/[\r\n]+/gu, " ");
+          if (key) detail = detail.replaceAll(key, "[已遮蔽]");
+          detail = detail.slice(0, 300);
+        }
+      } finally {
+        if (root) await rm(root, { recursive: true, force: true });
       }
+      signal.throwIfAborted();
       results.push({ agent, id: test.id, status, detail });
       console.log([agent, test.id, status, detail].join(" · "));
     }
@@ -455,13 +514,16 @@ async function main() {
       await writeFile(summary, report, { flag: "a" });
     }
   }
-  console.log("轨迹与汇总 " + artifacts);
+  console.log("评测报告 " + artifacts);
   if (results.some(({ status }) => status === "FAIL" || (values["require-keys"] && status === "SKIPPED"))) process.exitCode = 1;
 }
 
+const interruption = new AbortController();
+process.on("SIGINT", () => interruption.abort(new Error("评测收到 SIGINT，已清理夹具")));
+process.on("SIGTERM", () => interruption.abort(new Error("评测收到 SIGTERM，已清理夹具")));
 try {
-  await main();
+  await main(interruption.signal);
 } catch (error) {
-  console.error(error);
+  console.error(interruption.signal.aborted ? interruption.signal.reason.message : error);
   process.exitCode = 1;
 }

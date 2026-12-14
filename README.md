@@ -126,3 +126,7 @@ npm run eval:agents:dry
 ```
 
 也可用 `node scripts/eval-skill-agents.mjs --agent codex --dry-run --summary-file test-results/summary.md` 单跑 Codex 的离线自测。通过 `--artifacts-dir` 可指定轨迹和报告的保存目录。
+
+本机已在 Codex CLI 登录 ChatGPT 订阅账号时，运行 `npm run eval:codex:local` 即可联网评测三条 Codex 冷启动用例。每条用例只读复制 `~/.codex/auth.json` 中的本机登录凭据到独立的临时配置目录，凭据文件权限为 `0600`。评测只保留结果汇总，临时目录内的凭据和原始日志会随用例清理。
+
+`--codex-auth` 默认为 `api`，继续使用 API Key。`subscription` 显式使用本机订阅凭据。`auto` 优先使用 API Key，缺少 Key 时尝试本机订阅凭据。
