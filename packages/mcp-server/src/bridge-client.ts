@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -20,7 +21,7 @@ type SubmissionEvent = Extract<BridgeWsEvent, { type: "human_submitted" }>;
 
 const HEALTH_TIMEOUT_MS = 1_000;
 const REQUEST_TIMEOUT_MS = 5_000;
-const DESKTOP_STARTUP_MS = 15_000;
+const DESKTOP_STARTUP_MS = process.env.CI ? 45_000 : 15_000;
 
 export class BridgeUnavailableError extends Error {
   constructor(readonly connectionRefused = false) {
@@ -123,7 +124,7 @@ async function launchDesktop(): Promise<BridgeAddress | undefined> {
       const electron = requireDesktop("electron") as string;
       await Promise.all([access(new URL(entry, desktop)), access(new URL("dist/index.html", desktop))]);
       delete env.ELECTRON_RUN_AS_NODE;
-      child = spawn(electron, [...electronSandboxArgs(), fileURLToPath(desktop)], { ...options, env });
+      child = spawn(electron, [...electronSandboxArgs(), resolve(fileURLToPath(desktop))], { ...options, env });
     } catch {
       return undefined;
     }

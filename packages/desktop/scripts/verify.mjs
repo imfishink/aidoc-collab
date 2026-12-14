@@ -13,9 +13,10 @@ import { selectText } from "./select-text.mjs";
 import { assertRail } from "./assert-rail.mjs";
 import { createMockT3 } from "../test/mock-t3.mjs";
 
-const packageDir = fileURLToPath(new URL("../", import.meta.url));
+const packageDir = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const screenshotDir = process.argv[2] ? resolve(process.argv[2]) : undefined;
 const headless = process.env.AIDOC_HEADLESS ?? "1";
+const launchTimeout = process.env.CI ? 45_000 : 15_000;
 
 async function launch(mode, theme) {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "aidoc-verify-")));
@@ -34,10 +35,10 @@ async function launch(mode, theme) {
         AIDOC_BINDINGS_PATH: join(scratch, "本机设置", "bindings.json"), T3CODE_CLI_PATH: mock.cli,
         AIDOC_PREFERENCES_PATH: join(scratch, "本机设置", "preferences.json"),
       },
-      timeout: 15000,
+      timeout: launchTimeout,
     });
-    const page = await electron.firstWindow();
-    page.setDefaultTimeout(7000);
+    const page = await electron.firstWindow({ timeout: launchTimeout });
+    page.setDefaultTimeout(process.env.CI ? 15_000 : 7_000);
     page.on("pageerror", (error) => console.error(error));
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByText("AI协作文档", { exact: true }).waitFor();

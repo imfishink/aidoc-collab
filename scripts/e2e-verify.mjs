@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -21,10 +21,17 @@ import { selectText } from "../packages/desktop/scripts/select-text.mjs";
 import { assertRail } from "../packages/desktop/scripts/assert-rail.mjs";
 import { createMockT3 } from "../packages/desktop/test/mock-t3.mjs";
 
-const desktopDir = fileURLToPath(new URL("../packages/desktop/", import.meta.url));
+const desktopDir = resolve(fileURLToPath(new URL("../packages/desktop/", import.meta.url)));
 const cliPath = fileURLToPath(new URL("../packages/mcp-server/dist/cli.js", import.meta.url));
 const aidocPath = fileURLToPath(new URL("../packages/mcp-server/bin/aidoc", import.meta.url));
 const exec = promisify(execFile);
+const ci = Boolean(process.env.CI);
+const launchTimeout = ci ? 45_000 : 15_000;
+const coldOpenTimeout = ci ? 55_000 : 20_000;
+const reviewTimeout = ci ? 90_000 : 25_000;
+const deliveryTimeout = ci ? 10_000 : 2_000;
+// 覆盖一条用例内的多次冷启动、交互和关闭。
+const testOptions = (timeout) => ({ timeout: ci ? timeout * 3 : timeout });
 const lead = "第一句可以写得更直接。";
 const aside = "第二句留给读者判断。";
 const closing = "第三句补上一个例子。";
@@ -54,14 +61,15 @@ async function fixture(t) {
 async function withDesktop({ env, discovery }, run, args = []) {
   const electron = await _electron.launch({
     cwd: desktopDir, colorScheme: null, args: [...electronSandboxArgs(), desktopDir, ...args],
-    env: { ...process.env, ...env, ELECTRON_RUN_AS_NODE: "" }, timeout: 15_000,
+    env: { ...process.env, ...env }, timeout: launchTimeout,
   });
   const child = electron.process();
   try {
-    const page = await electron.firstWindow({ timeout: 8_000 });
-    page.setDefaultTimeout(7_000);
+    const page = await electron.firstWindow({ timeout: launchTimeout });
+    page.setDefaultTimeout(ci ? 15_000 : 7_000);
     await page.getByText("AI协作文档", { exact: true }).waitFor();
-    assert.equal((await readJson(discovery)).pid, child.pid);
+    // Windows 上 Playwright 的子进程是 cmd.exe，从 Electron 主进程取得实际 PID。
+    assert.equal((await readJson(discovery)).pid, await electron.evaluate(() => process.pid));
     await run(page, electron);
   } finally {
     if (child.exitCode === null && child.signalCode === null) await electron.close();
@@ -75,7 +83,16 @@ async function withClient({ directory, env }, run) {
     command: process.execPath,
     args: [cliPath],
     cwd: directory,
-    env,
+    // MCP stdio 只默认继承少量变量，按需启动桌面端也需要显示与 CI 环境。
+    env: {
+      DISPLAY: process.env.DISPLAY,
+      XAUTHORITY: process.env.XAUTHORITY,
+      WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
+      XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+      AIDOC_ELECTRON_NO_SANDBOX: process.env.AIDOC_ELECTRON_NO_SANDBOX,
+      CI: process.env.CI,
+      ...env,
+    },
     stderr: "inherit",
   });
   try {
@@ -114,7 +131,7 @@ async function fileSnapshot(path) {
   return { content, inode: info.ino, modified: info.mtimeNs };
 }
 
-test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_000 }, async (t) => {
+test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", testOptions(50_000), async (t) => {
   const setup = await fixture(t);
   const { filePath } = setup;
   const sidecar = getReviewSidecarPath(filePath);
@@ -133,8 +150,8 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       const heartbeat = Promise.withResolvers();
       let waiting = true;
       const opening = call(client, "start_review", {
-        ...first, title: "MCP 全链路审阅", waitForUser: true, timeoutMs: 25_000, heartbeatMs: 100,
-      }, { timeout: 30_000, onprogress: (entry) => {
+        ...first, title: "MCP 全链路审阅", waitForUser: true, timeoutMs: reviewTimeout, heartbeatMs: 100,
+      }, { timeout: reviewTimeout + deliveryTimeout + 3_000, onprogress: (entry) => {
         progress.push(entry);
         if (progress.length === 2) heartbeat.resolve();
       } }).finally(() => { waiting = false; });
@@ -204,7 +221,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
       assert.ok(waiting, "未点击提交前 MCP 调用应继续等待");
       await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).click();
       const answer = await Promise.race([opening,
-        delay(2_000, null, { ref: false }).then(() => assert.fail("点击提交后 2 秒内 MCP 尚未解除等待")),
+        delay(deliveryTimeout, null, { ref: false }).then(() => assert.fail(`点击提交后 ${deliveryTimeout / 1000} 秒内 MCP 尚未解除等待`)),
       ]);
       assert.equal(answer.status, "submitted");
       assert.equal(answer.source, "bridge");
@@ -276,7 +293,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", { timeout: 50_0
   });
 });
 
-test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 50_000 }, async (t) => {
+test("v1.1 文件通道、在线幂等和正式提交只读查询", testOptions(50_000), async (t) => {
   const setup = await fixture(t);
   const { filePath } = setup;
   const sidecar = getReviewSidecarPath(filePath);
@@ -425,7 +442,7 @@ async function stopDetachedDesktop({ discovery, env }) {
   assert.fail("按需启动的 Electron 未在 5 秒内正常退出");
 }
 
-test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造绑定", { timeout: 40_000 }, async (t) => {
+test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造绑定", testOptions(40_000), async (t) => {
   const setup = await fixture(t);
   const { filePath, discovery, env, mockT3 } = setup;
   const bindingsPath = env.AIDOC_BINDINGS_PATH;
@@ -528,14 +545,14 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
   });
 });
 
-test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout: 30_000 }, async (t) => {
+test("从其他目录启动独立 CLI 后按需拉起真实桌面端", testOptions(30_000), async (t) => {
   const setup = await fixture(t);
   const { filePath, discovery } = setup;
   setup.env.ELECTRON_RUN_AS_NODE = "1";
   await assert.rejects(stat(discovery), { code: "ENOENT" });
   try {
     await withClient(setup, async (client) => {
-      const opened = await call(client, "start_review", { filePath }, { timeout: 20_000 });
+      const opened = await call(client, "start_review", { filePath }, { timeout: coldOpenTimeout });
       assert.equal(opened.status, "opened");
       assert.equal(opened.source, "bridge");
       assert.equal(opened.review.documentPath, filePath);
@@ -547,7 +564,7 @@ test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout
   }
 });
 
-test("aidoc open --request 冷启动 Electron，命令退出后自动打开文档并保留当前 T3 绑定", { timeout: 30_000 }, async (t) => {
+test("aidoc open --request 冷启动 Electron，命令退出后自动打开文档并保留当前 T3 绑定", testOptions(30_000), async (t) => {
   const setup = await fixture(t);
   const { directory, filePath, discovery, env } = setup;
   const aidoc = join(directory, "aidoc");
@@ -569,8 +586,8 @@ test("aidoc open --request 冷启动 Electron，命令退出后自动打开文�
     delete launchEnv.AIDOC_DESKTOP_LAUNCH_CMD;
     const args = ["open", "--request", requestId];
     const result = process.platform === "win32"
-      ? await exec(process.execPath, [aidoc, ...args], { cwd: directory, env: launchEnv, timeout: 20_000, windowsHide: true })
-      : await exec(aidoc, args, { cwd: directory, env: launchEnv, timeout: 20_000 });
+      ? await exec(process.execPath, [aidoc, ...args], { cwd: directory, env: launchEnv, timeout: coldOpenTimeout, windowsHide: true })
+      : await exec(aidoc, args, { cwd: directory, env: launchEnv, timeout: coldOpenTimeout });
     assert.equal(result.stdout, "已打开 验收 文档 #1.md（已绑定当前 T3 会话）\n");
     assert.equal(result.stderr, "");
     const { pid } = await readJson(discovery);
@@ -600,7 +617,7 @@ async function closeLastWindow(electron, page) {
   assert.deepEqual(await exit, [0, null]);
 }
 
-test("可切换亮暗主题并跨冷启动恢复，启动参数只影响本次运行", { timeout: 50_000 }, async (t) => {
+test("可切换亮暗主题并跨冷启动恢复，启动参数只影响本次运行", testOptions(50_000), async (t) => {
   const setup = await fixture(t);
   const preferences = setup.env.AIDOC_PREFERENCES_PATH;
   const lightName = "切换到亮色模式";
@@ -663,7 +680,7 @@ test("可切换亮暗主题并跨冷启动恢复，启动参数只影响本次�
   await withDesktop(setup, async (page, electron) => { await assertTheme(page, electron, "dark"); });
 });
 
-test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点与草稿一致", { timeout: 50_000 }, async (t) => {
+test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点与草稿一致", testOptions(50_000), async (t) => {
   const setup = await fixture(t);
   const { filePath } = setup;
   const sidecar = getReviewSidecarPath(filePath);
@@ -785,7 +802,7 @@ test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点�
   });
 });
 
-test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人工草稿也可重开", { timeout: 50_000 }, async (t) => {
+test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人工草稿也可重开", testOptions(50_000), async (t) => {
   const setup = await fixture(t);
   const { filePath, discovery, mockT3 } = setup;
   const sidecar = getReviewSidecarPath(filePath);
@@ -881,7 +898,7 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
 });
 
 
-test("整组拒绝只处理组内待审项并逐条保存理由，组外建议仍可单条采纳", { timeout: 35_000 }, async (t) => {
+test("整组拒绝只处理组内待审项并逐条保存理由，组外建议仍可单条采纳", testOptions(35_000), async (t) => {
   const setup = await fixture(t);
   const { filePath } = setup;
   await withDesktop(setup, async (page) => {
@@ -920,7 +937,7 @@ test("整组拒绝只处理组内待审项并逐条保存理由，组外建议�
   });
 });
 
-test("提交进入临时只读态，继续编辑可解锁，收件箱与重开正确恢复阶段", { timeout: 50_000 }, async (t) => {
+test("提交进入临时只读态，继续编辑可解锁，收件箱与重开正确恢复阶段", testOptions(50_000), async (t) => {
   const setup = await fixture(t);
   const { filePath } = setup;
   const addComment = async (page, quote) => {
