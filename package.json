@@ -16,6 +16,8 @@
     "test": "npm test --workspaces",
     "pretest:e2e": "npm run build",
     "test:e2e": "node scripts/e2e-verify.mjs",
+    "verify:skill-mcp": "node scripts/verify-skill-and-mcp.mjs",
+    "eval:agents:dry": "node scripts/eval-skill-agents.mjs --agent all --dry-run",
     "start": "npm run start --workspace @aidoc-collab/desktop --"
   },
   "devDependencies": {
@@ -23,8 +25,10 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@types/node": "^22.19.0",
     "ajv": "^8.17.1",
+    "cross-spawn": "^7.1.2",
     "playwright-core": "^1.58.0",
     "tsx": "^4.21.0",
-    "typescript": "~5.9.3"
+    "typescript": "~5.9.3",
+    "yaml": "^2.9.1"
   }
 }

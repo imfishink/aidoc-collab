@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export async function createMockT3(scratch) {
-  const cli = join(scratch, "mock t3");
+  const cli = join(scratch, process.platform === "win32" ? "mock t3.cjs" : "mock t3");
   const log = join(scratch, "t3-messages.jsonl");
   const mode = join(scratch, "t3-mode");
   await writeFile(cli, `#!${process.execPath}

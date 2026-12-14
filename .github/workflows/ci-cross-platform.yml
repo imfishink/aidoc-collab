@@ -1,0 +1,86 @@
+name: 多平台回归
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: 私有仓也运行 macOS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-skill-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run verify:skill-mcp
+      - run: npm run eval:agents:dry
+
+  cross-platform-matrix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event.repository.private == false || (github.event_name == 'workflow_dispatch' && inputs.include_macos)) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+    env:
+      AIDOC_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: 准备 Linux 虚拟显示和中文字体
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth fonts-noto-cjk
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - name: 测试与桌面冒烟检查
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            AIDOC_ELECTRON_NO_SANDBOX=1 xvfb-run -a npm test
+          else
+            npm test
+          fi
+      - name: Electron E2E
+        shell: bash
+        env:
+          DEBUG: pw:browser
+        run: |
+          mkdir -p test-results
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            AIDOC_ELECTRON_NO_SANDBOX=1 xvfb-run -a npm run test:e2e 2>&1 | tee test-results/electron-e2e.log
+          else
+            npm run test:e2e 2>&1 | tee test-results/electron-e2e.log
+          fi
+      - name: 上传 E2E 失败日志
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: electron-e2e-${{ matrix.os }}
+          path: test-results/electron-e2e.log
+          if-no-files-found: ignore
+          retention-days: 7

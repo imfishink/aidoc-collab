@@ -17,6 +17,12 @@ export const BRIDGE_ROUTES = {
 
 export const BRIDGE_AUTH_SCHEME = "Bearer";
 
+export function electronSandboxArgs(): string[] {
+  return process.platform === "linux"
+    && (process.env.CI === "true" || process.env.AIDOC_ELECTRON_NO_SANDBOX === "1")
+    ? ["--no-sandbox"] : [];
+}
+
 export interface BridgeDiscoveryInfo {
   port: number;
   token: string;

@@ -31,12 +31,13 @@ async function fixture(t: TestContext) {
   return {
     directory, root, cwd, filePath, discoveryPath,
     run(args: string[], env: NodeJS.ProcessEnv = {}, workdir = cwd) {
-      return exec(aidoc, args, {
+      return exec(process.platform === "win32" ? process.execPath : aidoc,
+        process.platform === "win32" ? [aidoc, ...args] : args, {
         cwd: workdir,
         env: {
           ...process.env,
           AIDOC_BRIDGE_PATH: discoveryPath,
-          AIDOC_DESKTOP_LAUNCH_CMD: "exit 1",
+          AIDOC_DESKTOP_LAUNCH_CMD: process.platform === "win32" ? "exit /b 1" : "exit 1",
           T3CODE_THREAD_ID: "",
           ...env,
         },
@@ -82,7 +83,7 @@ test("限制向上查找的边界，并为无效参数及文档返回非零状�
   await assert.rejects(run([...args, "--workspace", root]), { code: 1, stderr: /找不到打开请求/ });
   const home = join(directory, "用户主目录");
   await mkdir(home);
-  await assert.rejects(run(args, { HOME: home }, home), { code: 1, stderr: /找不到打开请求/ });
+  await assert.rejects(run(args, { HOME: home, USERPROFILE: home }, home), { code: 1, stderr: /找不到打开请求/ });
   for (const badArgs of [[], ["wat"], ["open"], ["open", "--request"], ["open", "--workspace", root, filePath],
     [...args, filePath], [...args, "--request", requestId], ["open", "--t3ThreadId", "forged", filePath]]) {
     await assert.rejects(run(badArgs), { code: 1, stderr: /用法：aidoc open/ });
@@ -122,7 +123,9 @@ test("冷启动进程不继承会话 ID，CLI 退出后启动进程仍继续运�
   `);
   const result = await run(["open", filePath], {
     T3CODE_THREAD_ID: "mcp:launch:cold",
-    AIDOC_DESKTOP_LAUNCH_CMD: 'exec "$AIDOC_TEST_NODE" "$AIDOC_TEST_LAUNCHER"',
+    AIDOC_DESKTOP_LAUNCH_CMD: process.platform === "win32"
+      ? 'call "%AIDOC_TEST_NODE%" "%AIDOC_TEST_LAUNCHER%"'
+      : 'exec "$AIDOC_TEST_NODE" "$AIDOC_TEST_LAUNCHER"',
     AIDOC_TEST_NODE: process.execPath,
     AIDOC_TEST_LAUNCHER: launch,
     AIDOC_TEST_DIRECTORY: directory,

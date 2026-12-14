@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, extname, join, resolve } from "node:path";
 import { getTrustedBindingsPath } from "@aidoc-collab/shared";
 import type { ReviewSubmissionRecord, TrustedThreadBinding } from "@aidoc-collab/shared";
 import type { BindingInput, T3Delivery } from "./api.js";
@@ -27,6 +27,7 @@ function isBinding(value: unknown): value is TrustedThreadBinding {
 async function readBindings(path: string): Promise<TrustedThreadBinding[]> {
   try {
     if (!(await lstat(dirname(path))).isDirectory()) throw new Error("T3 绑定目录须为本机配置目录");
+    if (!(await lstat(path)).isFile()) throw new Error("T3 绑定配置须为本机文件");
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       if (!(await file.stat()).isFile()) throw new Error("T3 绑定配置须为本机文件");
@@ -78,7 +79,10 @@ type CliResult =
 
 function runCli(cli: string, args: string[], timeoutMs: number, input?: string): Promise<CliResult> {
   return new Promise((done) => {
-    const child = spawn(cli, args, { shell: false });
+    const nodeScript = process.platform === "win32" && extname(cli).toLowerCase() === ".cjs";
+    const child = nodeScript
+      ? spawn(process.execPath, [cli, ...args], { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+      : spawn(cli, args, { windowsHide: true });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     let stdout = "";
@@ -104,11 +108,12 @@ function runCli(cli: string, args: string[], timeoutMs: number, input?: string):
 }
 
 export async function detectT3Cli() {
+  const executable = process.platform === "win32" ? "t3.exe" : "t3";
   const candidates = [
     process.env.T3CODE_CLI_PATH,
-    join(homedir(), ".local", "bin", "t3"),
-    join(homedir(), ".t3", "bin", "t3"),
-    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map((directory) => join(directory, "t3")),
+    join(homedir(), ".local", "bin", executable),
+    join(homedir(), ".t3", "bin", executable),
+    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map((directory) => join(directory, executable)),
   ];
   for (const candidate of new Set(candidates.filter((path): path is string => !!path).map((path) => resolve(path)))) {
     try {

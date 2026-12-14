@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { _electron } from "playwright-core";
 import { WebSocket } from "ws";
 import {
-  BRIDGE_ROUTES, createQuoteAnchor, getAidocInboxDir, getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown,
+  BRIDGE_ROUTES, createQuoteAnchor, electronSandboxArgs, getAidocInboxDir, getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown,
 } from "@aidoc-collab/shared";
 import { selectText } from "./select-text.mjs";
 import { assertRail } from "./assert-rail.mjs";
@@ -28,7 +28,7 @@ async function launch(mode, theme) {
     electron = await _electron.launch({
       cwd: packageDir,
       colorScheme: null,
-      args: [packageDir, ...(mode ? ["--demo=" + mode] : []), ...(theme ? ["--theme=" + theme] : [])],
+      args: [...electronSandboxArgs(), packageDir, ...(mode ? ["--demo=" + mode] : []), ...(theme ? ["--theme=" + theme] : [])],
       env: {
         ...process.env, AIDOC_HEADLESS: headless, AIDOC_BRIDGE_PATH: bridgePath, AIDOC_DESKTOP_USER_DATA: userData,
         AIDOC_BINDINGS_PATH: join(scratch, "本机设置", "bindings.json"), T3CODE_CLI_PATH: mock.cli,
@@ -51,7 +51,9 @@ async function launch(mode, theme) {
       assert.deepEqual(state, { visible: false, focused: false, dockVisible: false });
     }
     const discovery = JSON.parse(await readFile(bridgePath, "utf8"));
-    assert.equal((await stat(bridgePath)).mode & 0o777, 0o600);
+    const bridgeFile = await stat(bridgePath);
+    assert.ok(bridgeFile.isFile());
+    if (process.platform !== "win32") assert.equal(bridgeFile.mode & 0o777, 0o600);
     return { electron, page, scratch, bridgePath, discovery, mock };
   } catch (error) {
     try { await electron?.close(); }

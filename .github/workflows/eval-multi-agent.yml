@@ -1,0 +1,66 @@
+name: 多 Agent Skill 冷启动评测
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: 运行平台
+        type: choice
+        default: ubuntu-latest
+        options: [ubuntu-latest, windows-latest, macos-latest, all-three]
+      agent:
+        description: 参与评测的 Agent
+        type: choice
+        default: all
+        options: [all, codex, claude]
+      dry_run:
+        description: 只运行离线夹具与判定器自测
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os == 'all-three' && '["ubuntu-latest","windows-latest","macos-latest"]' || format('["{0}"]', inputs.os)) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace @aidoc-collab/shared
+      - name: 安装 Codex CLI
+        if: ${{ !inputs.dry_run && (inputs.agent == 'all' || inputs.agent == 'codex') }}
+        run: npm install --global @openai/codex@0.177.4
+      - name: 安装 Claude Code
+        if: ${{ !inputs.dry_run && (inputs.agent == 'all' || inputs.agent == 'claude') }}
+        run: npm install --global @anthropic-ai/claude-code@2.1.144
+      - name: 评测并写入运行摘要
+        shell: bash
+        env:
+          EVAL_AGENT: ${{ inputs.agent }}
+          EVAL_DRY_RUN: ${{ inputs.dry_run }}
+          CODEX_API_KEY: ${{ !inputs.dry_run && inputs.agent != 'claude' && (secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY) || '' }}
+          ANTHROPIC_API_KEY: ${{ !inputs.dry_run && inputs.agent != 'codex' && secrets.ANTHROPIC_API_KEY || '' }}
+        run: |
+          args=(--agent "$EVAL_AGENT" --summary-file "$GITHUB_STEP_SUMMARY" --artifacts-dir test-results/skill-agents)
+          if [[ "$EVAL_DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          node scripts/eval-skill-agents.mjs "${args[@]}"
+      - name: 上传完整轨迹与报告
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: skill-agents-${{ matrix.os }}
+          path: test-results/skill-agents/
+          if-no-files-found: ignore
+          retention-days: 7

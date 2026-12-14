@@ -23,7 +23,7 @@ test("主题偏好默认暗色，可恢复损坏配置并原子更新", async (t
 
   await writeThemePreference(path, "light");
   assert.equal(await readThemePreference(path), "light");
-  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
   for (const contents of ["{", "null", '{"theme":"system"}']) {
     await writeFile(path, contents);
     assert.equal(await readThemePreference(path), "dark");

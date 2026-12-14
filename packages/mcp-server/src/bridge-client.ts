@@ -9,6 +9,7 @@ import {
   BRIDGE_AUTH_SCHEME,
   BRIDGE_HOST,
   BRIDGE_ROUTES,
+  electronSandboxArgs,
   getBridgeDiscoveryPath,
 } from "@aidoc-collab/shared";
 import type { BridgeDiscoveryInfo, BridgeHealthResponse, BridgeWsEvent } from "@aidoc-collab/shared";
@@ -106,7 +107,7 @@ export async function connectDesktop(signal: AbortSignal): Promise<BridgeAddress
 }
 
 async function launchDesktop(): Promise<BridgeAddress | undefined> {
-  const options = { detached: true, stdio: "ignore" } as const;
+  const options = { detached: true, stdio: "ignore", windowsHide: true } as const;
   const env = { ...process.env };
   // 当前会话只通过鉴权后的打开请求传递。
   delete env.T3CODE_THREAD_ID;
@@ -122,7 +123,7 @@ async function launchDesktop(): Promise<BridgeAddress | undefined> {
       const electron = requireDesktop("electron") as string;
       await Promise.all([access(new URL(entry, desktop)), access(new URL("dist/index.html", desktop))]);
       delete env.ELECTRON_RUN_AS_NODE;
-      child = spawn(electron, [fileURLToPath(desktop)], { ...options, env });
+      child = spawn(electron, [...electronSandboxArgs(), fileURLToPath(desktop)], { ...options, env });
     } catch {
       return undefined;
     }

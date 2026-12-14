@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme } from "electron";
+import { watchFile, unwatchFile } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -282,6 +283,14 @@ if (userData) app.setPath("userData", resolve(userData));
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   process.on("SIGTERM", () => app.quit());
+  // Windows 的 Node 信号会强制终止进程，静默 E2E 用独立标记走正常退出流程。
+  const stopFile = headless && process.env.AIDOC_HEADLESS_STOP_FILE;
+  if (stopFile) {
+    watchFile(stopFile, { interval: 100, persistent: false }, (info) => {
+      if (info.isFile()) app.quit();
+    });
+    app.once("will-quit", () => unwatchFile(stopFile));
+  }
   app.on("second-instance", () => { if (bridge) foreground(); });
   app.on("activate", () => { if (bridge && !quitting) createWindow(); });
   app.on("window-all-closed", () => app.quit());

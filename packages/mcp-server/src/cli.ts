@@ -71,7 +71,7 @@ function exitWithLine(stream: NodeJS.WriteStream, line: string, code: number) {
   stream.write(line.replace(/[\r\n]+/g, " ") + "\n", () => process.exit(code));
 }
 
-const entry = basename(process.argv[1] ?? "");
+const entry = basename(process.argv[1] ?? "").replace(/\.(?:cmd|exe)$/iu, "");
 if (entry === "aidoc" || (entry !== "aidoc-collab-mcp" && process.argv.length > 2)) {
   try {
     exitWithLine(process.stdout, await openDocument(process.argv.slice(2)), 0);

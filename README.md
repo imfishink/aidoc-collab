@@ -110,3 +110,19 @@ AIDOC_HEADLESS=1 npm run test:e2e # 主题切换与冷启动恢复、审阅交�
 ```
 
 桌面端测试需要图形桌面与本机回环连接，使用独立的临时文档、桥接文件、主题偏好和 Electron 配置目录。构建后可用 `AIDOC_HEADLESS=1 node packages/desktop/scripts/verify.mjs <截图目录>` 生成两种主题的审阅验收截图。伴生文件的 JSON Schema 可从 `@aidoc-collab/shared/review-document.schema.json` 读取。
+
+### GitHub Actions 多平台与多 Agent 测试
+
+- **多平台回归**（`.github/workflows/ci-cross-platform.yml`）在推送到 `main`、面向 `main` 的拉取请求以及手动触发时，检查 Skill、MCP stdio、构建、类型、单测和 Electron E2E。私有仓日常运行 Linux 和 Windows，需要时手动开启 `include_macos`。公开仓默认包含 macOS。Linux 用 Xvfb 跑桌面测试，各平台的 E2E 失败时保留日志。
+- **多 Agent 冷启动评测**（`.github/workflows/eval-multi-agent.yml`）只接受手动触发。可选系统和 Agent，适合先在 Ubuntu 上运行 `dry_run`，再按需运行真实评测。每个用例使用独立的临时工作区和配置目录，检查自然投递、按拒绝反馈继续下一轮和普通任务防误触。运行结果写入 Actions 摘要，JSONL 轨迹、标准错误和报告保存在 Artifact。
+
+真实评测使用仓库 Actions Secrets。Codex 读取 `CODEX_API_KEY`，缺省时使用 `OPENAI_API_KEY`。Claude Code 读取 `ANTHROPIC_API_KEY`。缺少对应 Secret 或 CLI 时报告 `SKIPPED`。本机传入 `--require-keys` 可让跳过导致失败。离线校验使用以下命令。
+
+```sh
+npm ci
+npm run build
+npm run verify:skill-mcp
+npm run eval:agents:dry
+```
+
+也可用 `node scripts/eval-skill-agents.mjs --agent codex --dry-run --summary-file test-results/summary.md` 单跑 Codex 的离线自测。通过 `--artifacts-dir` 可指定轨迹和报告的保存目录。

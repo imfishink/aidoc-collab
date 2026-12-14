@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
-  BRIDGE_ROUTES, createQuoteAnchor, getAidocChannelDir, getAidocOutboxDir, getInboxRequestPath, getOutboxSubmissionPath,
+  BRIDGE_ROUTES, createQuoteAnchor, electronSandboxArgs, getAidocChannelDir, getAidocOutboxDir, getInboxRequestPath, getOutboxSubmissionPath,
   getReviewSidecarPath, hashMarkdown, writeOpenRequest,
 } from "@aidoc-collab/shared";
 import { _electron } from "playwright-core";
@@ -44,6 +44,7 @@ async function fixture(t) {
     AIDOC_HEADLESS: process.env.AIDOC_HEADLESS ?? "1",
     AIDOC_BRIDGE_PATH: discovery,
     AIDOC_DESKTOP_USER_DATA: profile,
+    ...(process.platform === "win32" ? { AIDOC_HEADLESS_STOP_FILE: join(directory, "electron-stop") } : {}),
     AIDOC_BINDINGS_PATH: join(directory, "bindings.json"),
     AIDOC_PREFERENCES_PATH: join(directory, "preferences.json"),
     T3CODE_CLI_PATH: mockT3.cli,
@@ -52,7 +53,8 @@ async function fixture(t) {
 
 async function withDesktop({ env, discovery }, run, args = []) {
   const electron = await _electron.launch({
-    cwd: desktopDir, colorScheme: null, args: [desktopDir, ...args], env: { ...process.env, ...env }, timeout: 15_000,
+    cwd: desktopDir, colorScheme: null, args: [...electronSandboxArgs(), desktopDir, ...args],
+    env: { ...process.env, ...env, ELECTRON_RUN_AS_NODE: "" }, timeout: 15_000,
   });
   const child = electron.process();
   try {
@@ -401,14 +403,15 @@ test("v1.1 文件通道、在线幂等和正式提交只读查询", { timeout: 5
   assert.deepEqual(await fileSnapshot(outboxPath), frozenOutbox);
 });
 
-async function stopDetachedDesktop(discovery) {
+async function stopDetachedDesktop({ discovery, env }) {
   const info = await readJson(discovery).catch((error) => {
     if (error.code === "ENOENT") return undefined;
     throw error;
   });
   if (!info) return;
   assert.ok(Number.isInteger(info.pid) && info.pid > 0);
-  process.kill(info.pid, "SIGTERM");
+  if (process.platform === "win32") await writeFile(env.AIDOC_HEADLESS_STOP_FILE, "");
+  else process.kill(info.pid, "SIGTERM");
   for (let attempt = 0; attempt < 100; attempt++) {
     try {
       process.kill(info.pid, 0);
@@ -482,7 +485,7 @@ test("受信任 MCP 自动绑定并回传原 T3 会话，拒绝工作区伪造�
       assert.equal(binding.enabled, true);
       assert.equal(binding.threadId, threadId);
       assert.equal(binding.threadTitle, threadTitle);
-      assert.equal((await stat(bindingsPath)).mode & 0o777, 0o600);
+      if (process.platform !== "win32") assert.equal((await stat(bindingsPath)).mode & 0o777, 0o600);
       const savedBinding = await fileSnapshot(bindingsPath);
       await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
       await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
@@ -540,7 +543,7 @@ test("从其他目录启动独立 CLI 后按需拉起真实桌面端", { timeout
       process.kill((await readJson(discovery)).pid, 0);
     });
   } finally {
-    await stopDetachedDesktop(discovery);
+    await stopDetachedDesktop(setup);
   }
 });
 
@@ -564,7 +567,10 @@ test("aidoc open --request 冷启动 Electron，命令退出后自动打开文�
   try {
     const launchEnv = { ...process.env, ...env, T3CODE_THREAD_ID: threadId };
     delete launchEnv.AIDOC_DESKTOP_LAUNCH_CMD;
-    const result = await exec(aidoc, ["open", "--request", requestId], { cwd: directory, env: launchEnv, timeout: 20_000 });
+    const args = ["open", "--request", requestId];
+    const result = process.platform === "win32"
+      ? await exec(process.execPath, [aidoc, ...args], { cwd: directory, env: launchEnv, timeout: 20_000, windowsHide: true })
+      : await exec(aidoc, args, { cwd: directory, env: launchEnv, timeout: 20_000 });
     assert.equal(result.stdout, "已打开 验收 文档 #1.md（已绑定当前 T3 会话）\n");
     assert.equal(result.stderr, "");
     const { pid } = await readJson(discovery);
@@ -582,7 +588,7 @@ test("aidoc open --request 冷启动 Electron，命令退出后自动打开文�
     assert.deepEqual(review.processedRequestIds, [inboxRequestId]);
     assert.equal(review.activeItems[0].id, "cold-open");
   } finally {
-    await stopDetachedDesktop(discovery);
+    await stopDetachedDesktop(setup);
   }
 });
 

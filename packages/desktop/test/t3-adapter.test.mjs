@@ -39,7 +39,7 @@ test("T3 仅使用本机启用绑定，并对每次保存只发送一次", async
   assert.deepEqual(await notifyT3(record, outboxPath), { status: "disabled" });
   await assert.rejects(stat(log), { code: "ENOENT" });
   await saveBinding(document, { ...binding, threadId: `  ${binding.threadId}  `, threadTitle: "  协作  " });
-  assert.equal((await stat(bindings)).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal((await stat(bindings)).mode & 0o777, 0o600);
   const enabled = await getBinding(document);
   assert.equal(enabled.host, "t3");
   assert.equal(enabled.threadId, binding.threadId);

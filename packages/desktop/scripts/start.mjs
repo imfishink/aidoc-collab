@@ -1,11 +1,14 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import electron from "electron";
+import { electronSandboxArgs } from "@aidoc-collab/shared";
 
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
 const desktop = fileURLToPath(new URL("../", import.meta.url));
-const child = spawn(electron, [desktop, ...process.argv.slice(2)], { env, stdio: "inherit" });
+const child = spawn(electron, [...electronSandboxArgs(), desktop, ...process.argv.slice(2)], {
+  env, stdio: "inherit", windowsHide: true,
+});
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.once(signal, () => child.kill(signal));
