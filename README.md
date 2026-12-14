@@ -11,15 +11,15 @@ npm ci
 npm run build
 ```
 
-将 `app/packages/mcp-server/bin` 加到 T3 项目终端的 `PATH`，即可执行 AI 给出的打开命令。把下例 UUID 换成 AI 给出的请求 ID。有多个工作区时，可通过 `--workspace` 指定这一请求所在的目录。
+将 `aidoc` 软链到已在 `PATH` 中的目录（例如 `~/.local/bin/aidoc`），或将 `app/packages/mcp-server/bin` 加入 `PATH`。配置完成后，在 T3 Code（`auto` 模式）等具备本地命令执行能力的 AI 宿主中，创作者只需在对话里说「打开这篇稿子」，AI 即可直接静默执行 `aidoc open` 拉起窗口（零审批弹窗、不出现命令行、不展开底部终端）；也支持手动在终端执行：
 
 ```sh
-export PATH="/绝对路径/app/packages/mcp-server/bin:$PATH"
-aidoc open --request b7b19511-ff75-49dd-8fff-c02dd5597dd0
+ln -sf "/绝对路径/app/packages/mcp-server/dist/cli.js" "$HOME/.local/bin/aidoc"
 aidoc open "./文稿.md"
+aidoc open --request b7b19511-ff75-49dd-8fff-c02dd5597dd0
 ```
 
-`aidoc open` 会按需启动桌面端，打开文档后立即退出。若在提供 `T3CODE_THREAD_ID` 的 T3 终端运行，桌面会自动绑定原会话，并在顶栏显示「已连 AI」。关掉最后一个窗体即可退出应用，重开同一文档会恢复已保存的审阅和草稿。
+`aidoc open` 会按需冷启动桌面端，自动读取 `T3CODE_THREAD_ID` 绑定原会话（顶栏亮起「已连 AI」），打开确认后立即退出。关掉最后一个窗口即彻底退出应用、无后台常驻，重开同一文档会恢复已保存的审阅和草稿。
 
 也可以在 `app/` 运行 `npm start`，点击「打开本地 Markdown」开始离线修订。顶栏文件名可以换文档，「纯净预览」可以切换正文视图。构建后可用以下命令打开内置演示。
 
