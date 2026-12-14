@@ -30,7 +30,13 @@ npm start -- --demo=human  # 人工改字、纯批注与拒绝反馈
 
 切换演示前请先退出正在运行的应用。
 
-## v1.6 审阅流程
+## 亮色与暗色主题
+
+点击标题栏右上角的太阳或月亮即可切换主题。首次启动默认使用暗色，手动选择会保存在本机，下次启动自动恢复。
+
+可通过启动参数临时指定主题，例如 `npm start -- --demo=ai --theme=light` 或 `npm start -- --theme=dark`。参数与当次运行中的主题切换只影响这一次启动，原偏好会在常规启动时恢复。请先退出已打开的窗口，让参数在冷启动时生效。
+
+## 审阅流程
 
 1. 有待审的 AI 建议时，每处建议在对应原文旁各有一张卡片，可逐条采纳或拒绝。同因建议使用同色组标，悬停任意一处会同步突出整组。组内至少有两处待审时，每张卡片会显示组内进度，并提供「整组采纳」「整组拒绝」。逐条或整组拒绝时，可填理由或留空直接回车。采纳结果立即写进原稿。
 2. 审完最后一处建议后，桌面端自动开放人工改字、插入、删除和批注。每条人工修订和批注可单独填写理由。点击卡片上的「撤销」恢复该处原文，点击「删除」移除纯批注及其正文高亮。拒绝反馈可编辑、移除或单独提交。
@@ -100,7 +106,7 @@ npm start -- --demo=human  # 人工改字、纯批注与拒绝反馈
 npm run build      # 依次构建 shared、mcp-server、desktop
 npm run typecheck  # 检查三个工作区的 TypeScript
 AIDOC_HEADLESS=1 npm test         # 三个工作区的测试，含桌面端桥接检查
-AIDOC_HEADLESS=1 npm run test:e2e # Electron 审阅交互、锚点重排、草稿恢复、MCP、文件通道与 T3 回传
+AIDOC_HEADLESS=1 npm run test:e2e # 主题切换与冷启动恢复、审阅交互、MCP、文件通道与 T3 回传
 ```
 
-桌面端测试需要图形桌面与本机回环连接，使用独立的临时文档、桥接文件和 Electron 配置目录。伴生文件的 JSON Schema 可从 `@aidoc-collab/shared/review-document.schema.json` 读取。
+桌面端测试需要图形桌面与本机回环连接，使用独立的临时文档、桥接文件、主题偏好和 Electron 配置目录。构建后可用 `AIDOC_HEADLESS=1 node packages/desktop/scripts/verify.mjs <截图目录>` 生成两种主题的审阅验收截图。伴生文件的 JSON Schema 可从 `@aidoc-collab/shared/review-document.schema.json` 读取。

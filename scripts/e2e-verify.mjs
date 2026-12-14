@@ -45,13 +45,14 @@ async function fixture(t) {
     AIDOC_BRIDGE_PATH: discovery,
     AIDOC_DESKTOP_USER_DATA: profile,
     AIDOC_BINDINGS_PATH: join(directory, "bindings.json"),
+    AIDOC_PREFERENCES_PATH: join(directory, "preferences.json"),
     T3CODE_CLI_PATH: mockT3.cli,
   } };
 }
 
-async function withDesktop({ env, discovery }, run) {
+async function withDesktop({ env, discovery }, run, args = []) {
   const electron = await _electron.launch({
-    cwd: desktopDir, args: [desktopDir], env: { ...process.env, ...env }, timeout: 15_000,
+    cwd: desktopDir, colorScheme: null, args: [desktopDir, ...args], env: { ...process.env, ...env }, timeout: 15_000,
   });
   const child = electron.process();
   try {
@@ -592,6 +593,69 @@ async function closeLastWindow(electron, page) {
   await browser.evaluate((window) => { setTimeout(() => window.close(), 0); });
   assert.deepEqual(await exit, [0, null]);
 }
+
+test("可切换亮暗主题并跨冷启动恢复，启动参数只影响本次运行", { timeout: 50_000 }, async (t) => {
+  const setup = await fixture(t);
+  const preferences = setup.env.AIDOC_PREFERENCES_PATH;
+  const lightName = "切换到亮色模式";
+  const darkName = "切换到暗色模式";
+
+  async function assertTheme(page, electron, theme) {
+    const light = theme === "light";
+    const name = light ? darkName : lightName;
+    const toggle = page.getByRole("button", { name, exact: true });
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute("title"), name);
+    assert.equal(await toggle.locator(light ? "svg.lucide-moon" : "svg.lucide-sun").count(), 1);
+    await page.waitForFunction((theme) => matchMedia("(prefers-color-scheme: " + theme + ")").matches, theme);
+    assert.deepEqual(await page.locator("html").evaluate((root) => {
+      const style = getComputedStyle(root);
+      return [root.dataset.theme, style.colorScheme, style.backgroundColor];
+    }), [theme, theme, light ? "rgb(250, 249, 245)" : "rgb(24, 25, 28)"]);
+    const native = await electron.evaluate(({ nativeTheme, BrowserWindow }) => ({
+      theme: nativeTheme.themeSource, background: BrowserWindow.getAllWindows()[0].getBackgroundColor(),
+    }));
+    assert.equal(native.theme, theme);
+    assert.equal(native.background.toLowerCase(), light ? "#faf9f5" : "#18191c");
+    return toggle;
+  }
+
+  const localTheme = (page) => page.evaluate(() => localStorage.getItem("aidoc.theme"));
+  await withDesktop(setup, async (page, electron) => {
+    await assert.rejects(stat(preferences), { code: "ENOENT" });
+    const sun = await assertTheme(page, electron, "dark");
+    await sun.focus();
+    await sun.press("Space");
+    await assertTheme(page, electron, "light");
+    assert.equal(await localTheme(page), "light");
+    await closeLastWindow(electron, page);
+  });
+  assert.deepEqual(await readJson(preferences), { theme: "light" });
+
+  await withDesktop(setup, async (page, electron) => {
+    await assertTheme(page, electron, "dark");
+    assert.equal(await localTheme(page), "light");
+  }, ["--theme=dark"]);
+  await withDesktop(setup, async (page, electron) => {
+    const moon = await assertTheme(page, electron, "light");
+    await moon.click();
+    await assertTheme(page, electron, "dark");
+    assert.equal(await localTheme(page), "light");
+  }, ["--theme=light"]);
+  assert.deepEqual(await readJson(preferences), { theme: "light" });
+
+  await withDesktop(setup, async (page, electron) => {
+    const moon = await assertTheme(page, electron, "light");
+    await page.reload();
+    await assertTheme(page, electron, "light");
+    await moon.click();
+    await assertTheme(page, electron, "dark");
+    assert.equal(await localTheme(page), "dark");
+    await closeLastWindow(electron, page);
+  });
+  assert.deepEqual(await readJson(preferences), { theme: "dark" });
+  await withDesktop(setup, async (page, electron) => { await assertTheme(page, electron, "dark"); });
+});
 
 test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点与草稿一致", { timeout: 50_000 }, async (t) => {
   const setup = await fixture(t);

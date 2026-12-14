@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = electron;
 import type { BindingEvent, DesktopApi, DesktopEvent } from "./api.js";
 
 const api: DesktopApi = {
+  setTheme: (theme) => ipcRenderer.invoke("theme:set", theme),
   current: () => ipcRenderer.invoke("document:current"),
   openFile: () => ipcRenderer.invoke("document:open-file"),
   saveDraft: (request) => ipcRenderer.invoke("document:save-draft", request),

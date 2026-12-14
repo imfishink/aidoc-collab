@@ -17,7 +17,7 @@ const packageDir = fileURLToPath(new URL("../", import.meta.url));
 const screenshotDir = process.argv[2] ? resolve(process.argv[2]) : undefined;
 const headless = process.env.AIDOC_HEADLESS ?? "1";
 
-async function launch(mode) {
+async function launch(mode, theme) {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "aidoc-verify-")));
   const bridgePath = join(scratch, "bridge.json");
   let electron;
@@ -27,10 +27,12 @@ async function launch(mode) {
     const mock = await createMockT3(scratch);
     electron = await _electron.launch({
       cwd: packageDir,
-      args: [packageDir, ...(mode ? ["--demo=" + mode] : [])],
+      colorScheme: null,
+      args: [packageDir, ...(mode ? ["--demo=" + mode] : []), ...(theme ? ["--theme=" + theme] : [])],
       env: {
         ...process.env, AIDOC_HEADLESS: headless, AIDOC_BRIDGE_PATH: bridgePath, AIDOC_DESKTOP_USER_DATA: userData,
         AIDOC_BINDINGS_PATH: join(scratch, "本机设置", "bindings.json"), T3CODE_CLI_PATH: mock.cli,
+        AIDOC_PREFERENCES_PATH: join(scratch, "本机设置", "preferences.json"),
       },
       timeout: 15000,
     });
@@ -39,6 +41,7 @@ async function launch(mode) {
     page.on("pageerror", (error) => console.error(error));
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByText("AI协作文档", { exact: true }).waitFor();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), theme ?? "dark");
     if (headless === "1") {
       const state = await electron.evaluate(({ app, BrowserWindow }) => ({
         visible: BrowserWindow.getAllWindows()[0].isVisible(),
@@ -66,8 +69,8 @@ async function close({ electron, bridgePath, scratch }) {
   }
 }
 
-async function verifyBridge() {
-  const running = await launch();
+async function verifyBridge(theme) {
+  const running = await launch(undefined, theme);
   const { page, scratch, discovery } = running;
   const filePath = join(scratch, "验收文档.md");
   const raw = "# 验收文档\n\n第一句可以写得更直接。第二句保留为批注。\n\n- 保留列表\n\n> 保留引用\n";
@@ -90,6 +93,10 @@ async function verifyBridge() {
   socket.on("message", (data) => events.push(JSON.parse(data.toString())));
   try {
     await once(socket, "open");
+    if (theme === "light") {
+      await assertReadable(page.locator(".empty-workspace span"), page.locator("html"));
+      await assertReadable(page.getByRole("button", { name: "打开本地 Markdown", exact: true }));
+    }
     const route = BRIDGE_ROUTES.state + "?filePath=" + encodeURIComponent(filePath);
     assert.equal((await get(route)).review.currentVersionId, "v1");
     await assert.rejects(stat(getReviewSidecarPath(filePath)), { code: "ENOENT" });
@@ -114,6 +121,13 @@ async function verifyBridge() {
     const connected = page.getByRole("button", { name: "已连 AI", exact: true });
     await connected.click();
     await page.getByText("已检测到 t3 CLI", { exact: true }).waitFor();
+    if (theme === "light") {
+      await assertReadable(page.getByLabel("T3 threadId"));
+      await assertReadable(page.locator(".t3-cli-status"), page.locator(".t3-popover"));
+      await assertReadable(page.locator(".select-control option").first());
+      await assertReadable(page.locator(".article blockquote"), page.locator(".editor-shell"));
+      await assertReadable(page.locator(".article li"), page.locator(".editor-shell"), "::marker");
+    }
     await page.getByLabel("T3 threadId").fill("mcp:launch:verify-test");
     await page.getByRole("button", { name: "保存", exact: true }).click();
     await connected.waitFor();
@@ -122,6 +136,7 @@ async function verifyBridge() {
     await page.keyboard.insertText("开门见山。");
     await page.locator(".article .revision.added").filter({ hasText: "开门见山" }).waitFor();
     await selectText(page, "第二句保留为批注。");
+    if (theme === "light") await assertReadable(page.getByRole("button", { name: "仅批注" }));
     await page.getByRole("button", { name: "仅批注" }).click();
     await page.locator(".article .revision.commented").waitFor();
     assert.equal(await page.getByRole("checkbox").count(), 0);
@@ -132,6 +147,10 @@ async function verifyBridge() {
     assert.equal(await submit.count(), 1);
     await submit.click();
     await page.getByText("已提交，AI 正在排队处理", { exact: true }).waitFor();
+    if (theme === "light") {
+      await assertReadable(page.getByText("等待 AI 回复中…", { exact: true }), page.locator(".toolbar"));
+      await assertReadable(page.getByRole("button", { name: "继续编辑", exact: true }));
+    }
     const event = events.find(({ type }) => type === "human_submitted");
     assert.equal(event.waitId, "wait-verify");
     assert.deepEqual(event.submission.groups, []);
@@ -228,6 +247,7 @@ async function verifyBridge() {
     await page.getByText(/新一轮建议正在排队/u).waitFor();
     await page.getByRole("button", { name: "全部拒绝" }).click();
     await page.getByText(/AI 建议与当前文档版本不一致/u).waitFor();
+    if (theme === "light") await assertReadable(page.locator(".inbox-conflict"));
     assert.deepEqual((await get(route)).review.processedRequestIds, ["electron-inbox"]);
     assert.ok((await stat(join(inbox, "electron-conflict.json"))).isFile());
     await connected.click();
@@ -273,9 +293,23 @@ async function verifyToolbarLabels(page) {
   assert.equal(versionFits, true, "顶栏当前版本名应完整显示");
 }
 
-async function screenshots() {
-  await mkdir(screenshotDir, { recursive: true });
-  const ai = await launch("ai");
+async function assertReadable(locator, surface = locator, pseudo = null) {
+  function luminance(rgb) {
+    const channels = rgb.match(/\d+/g).slice(0, 3).map((channel) => {
+      const fraction = Number(channel) / 255;
+      return fraction <= 0.04045 ? fraction / 12.92 : ((fraction + 0.055) / 1.055) ** 2.4;
+    });
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  }
+  const ink = await locator.evaluate((node, pseudo) => getComputedStyle(node, pseudo).color, pseudo);
+  const fill = await surface.evaluate((node) => getComputedStyle(node).backgroundColor);
+  const colors = [luminance(ink), luminance(fill)].sort((left, right) => right - left);
+  const ratio = (colors[0] + 0.05) / (colors[1] + 0.05);
+  assert.ok(ratio >= 4.5, locator + " 对比度 " + ratio.toFixed(2) + "（" + ink + " / " + fill + "）");
+}
+
+async function screenshots(theme, aiName, humanName) {
+  const ai = await launch("ai", theme);
   try {
     await ai.page.setViewportSize({ width: 1440, height: 960 });
     await ai.page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
@@ -299,10 +333,20 @@ async function screenshots() {
     ], { exact: true });
     await verifyToolbarLabels(ai.page);
     await verifyArticleFits(ai.page);
-    await ai.page.screenshot({ path: join(screenshotDir, "01-AI建议与方案A联动态.png") });
+    if (theme === "light") {
+      await assertReadable(ai.page.locator(".article .revision.removed").first());
+      await assertReadable(ai.page.locator(".article .revision.added").first());
+      await assertReadable(ai.page.locator('.article [data-revision="ai-1"] .revision-badge'));
+      await assertReadable(a1.locator(".reason-letter"));
+      await assertReadable(b.locator(".reason-letter"));
+      const reason = b.getByRole("textbox", { name: "拒绝理由" });
+      await assertReadable(reason, reason, "::placeholder");
+      await assertReadable(b.getByRole("button", { name: "确认拒绝" }));
+    }
+    await ai.page.screenshot({ path: join(screenshotDir, aiName) });
   } finally { await close(ai); }
 
-  const human = await launch("human");
+  const human = await launch("human", theme);
   try {
     await human.page.setViewportSize({ width: 1440, height: 960 });
     await human.page.getByRole("textbox", { name: "填写改字理由" }).waitFor();
@@ -318,13 +362,27 @@ async function screenshots() {
       ["human-2", '.article .revision.commented[data-revision="human-2"]'],
       ["demo-rejection", '.article .rejected-anchor[data-revision="demo-rejection"]'],
     ], { exact: true });
-    await human.page.locator('.article [data-revision="human-1"] .revision.removed').hover();
+    await human.page.locator(theme === "light"
+      ? '.article .revision.added[data-revision="human-1"]'
+      : '.article [data-revision="human-1"] .revision.removed').hover();
     await human.page.locator('.human-card.focused[data-target="human-1"]').waitFor();
+    if (theme === "light") {
+      await human.page.locator(".revision-outlines > span").first().waitFor();
+      await assertReadable(human.page.locator(".article .revision.commented"));
+      await assertReadable(human.page.locator(".article .rejected-anchor"));
+      const notes = human.page.getByRole("textbox", { name: "填写改字理由" });
+      await assertReadable(notes);
+    }
     await verifyToolbarLabels(human.page);
     await verifyArticleFits(human.page);
-    await human.page.screenshot({ path: join(screenshotDir, "02-人类混合修订与合并理由态.png") });
+    await human.page.screenshot({ path: join(screenshotDir, humanName) });
   } finally { await close(human); }
 }
 
 await verifyBridge();
-if (screenshotDir) await screenshots();
+await verifyBridge("light");
+if (screenshotDir) {
+  await mkdir(screenshotDir, { recursive: true });
+  await screenshots("dark", "01-AI建议与方案A联动态.png", "02-人类混合修订与合并理由态.png");
+  await screenshots("light", "03-亮色模式AI建议态.png", "04-亮色模式人工修订态.png");
+}

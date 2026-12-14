@@ -1,6 +1,7 @@
 import type {
   BridgeSubmitHumanRequest, RejectedSuggestionFeedback, ReviewDocumentFile, RevisionItem, ReasonGroup, TrustedThreadBinding,
 } from "@aidoc-collab/shared";
+import type { Theme } from "./theme.js";
 
 export interface DesktopSession {
   review: ReviewDocumentFile;
@@ -62,6 +63,7 @@ export interface DesktopSubmission {
 }
 
 export interface DesktopApi {
+  setTheme(theme: Theme): Promise<void>;
   current(): Promise<DesktopSession | null>;
   openFile(): Promise<DesktopSession | null>;
   saveDraft(request: DraftRequest): Promise<DesktopSession>;

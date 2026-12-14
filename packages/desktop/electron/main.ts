@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme } from "electron";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -13,6 +13,8 @@ import {
   requireRevision, saveReview, submitHuman as persistSubmission,
 } from "./store.js";
 import { detectT3Cli, getBinding, notifyT3, saveBinding } from "./t3-adapter.js";
+import { getPreferencesPath, getThemeOverride, isTheme, readThemePreference, themeBackground, writeThemePreference } from "./theme.js";
+import type { Theme } from "./theme.js";
 
 let window: BrowserWindow | null = null;
 let current: DesktopSession | null = null;
@@ -28,6 +30,9 @@ const sessions = new Map<string, { title?: string; waitId?: string }>();
 const headless = process.env.AIDOC_HEADLESS === "1";
 const demo = process.argv.find((arg) => arg.startsWith("--demo="))?.split("=")[1]
   ?? (process.argv.includes("--demo") ? "ai" : undefined);
+const themeOverride = getThemeOverride(process.argv);
+const preferencesPath = getPreferencesPath();
+let theme: Theme = "dark";
 
 function queue<T>(task: () => Promise<T>): Promise<T> {
   if (quitting) return Promise.reject(new RequestError("应用正在退出", 503));
@@ -41,7 +46,7 @@ function createWindow() {
   const browser = new BrowserWindow({
     title: "AI协作文档",
     width: 1440, height: 900, minWidth: 850, minHeight: 570,
-    backgroundColor: "#18191C",
+    backgroundColor: themeBackground[theme],
     autoHideMenuBar: true,
     show: !headless,
     paintWhenInitiallyHidden: true,
@@ -56,7 +61,11 @@ function createWindow() {
   browser.webContents.on("will-navigate", (event) => event.preventDefault());
   browser.on("closed", () => { if (window === browser) window = null; });
   void browser.loadFile(fileURLToPath(new URL("../../dist/index.html", import.meta.url)), {
-    query: { ...(demo === "ai" || demo === "human" ? { demo } : {}), ...(process.platform === "darwin" ? { platform: "darwin" } : {}) },
+    query: {
+      ...(demo === "ai" || demo === "human" ? { demo } : {}),
+      ...(themeOverride ? { themePreview: "1" } : {}),
+      ...(process.platform === "darwin" ? { platform: "darwin" } : {}),
+    },
   });
   window = browser;
   return browser;
@@ -185,6 +194,22 @@ function requireCurrentDocument(path: unknown) {
 }
 
 function registerIpc() {
+  ipcMain.handle("theme:set", (event, value: unknown) => {
+    assertRenderer(event);
+    if (!isTheme(value)) throw new RequestError("主题须为 light 或 dark");
+    return queue(async () => {
+      theme = value;
+      nativeTheme.themeSource = theme;
+      window?.setBackgroundColor(themeBackground[theme]);
+      if (themeOverride) return;
+      try {
+        await writeThemePreference(preferencesPath, theme);
+      } catch (error) {
+        console.error("写入主题偏好失败", error);
+        throw new RequestError("主题已切换，本机偏好保存失败", 500);
+      }
+    });
+  });
   ipcMain.handle("document:current", (event) => {
     assertRenderer(event);
     return current;
@@ -257,8 +282,8 @@ if (userData) app.setPath("userData", resolve(userData));
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   process.on("SIGTERM", () => app.quit());
-  app.on("second-instance", () => foreground());
-  app.on("activate", () => { if (!quitting) createWindow(); });
+  app.on("second-instance", () => { if (bridge) foreground(); });
+  app.on("activate", () => { if (bridge && !quitting) createWindow(); });
   app.on("window-all-closed", () => app.quit());
   app.on("will-quit", (event) => {
     if (!bridge || quitting) return;
@@ -270,6 +295,8 @@ else {
   });
   void app.whenReady().then(async () => {
     if (headless && process.platform === "darwin") app.dock?.hide();
+    theme = themeOverride ?? await readThemePreference(preferencesPath);
+    nativeTheme.themeSource = theme;
     registerIpc();
     bridge = await startBridge({
       open: (request) => queue(() => openSession(request)),

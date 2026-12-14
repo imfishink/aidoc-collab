@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
 import {
-  applyAcceptedRevisions, createQuoteAnchor, GROUP_COLOR_PALETTE, pushVersionSnapshot,
+  applyAcceptedRevisions, createQuoteAnchor, pushVersionSnapshot,
 } from "@aidoc-collab/shared";
 import type { ReasonGroup, RejectedSuggestionFeedback, RevisionItem } from "@aidoc-collab/shared";
 import {
   Check, ChevronDown, ChevronRight, Eye, FileText, FolderOpen, GitBranch, MessageSquare,
-  PenLine, Send, Sparkles, Unplug,
+  Moon, PenLine, Send, Sparkles, Sun, Unplug,
 } from "lucide-react";
 import type { DesktopApi, DesktopSession, DesktopSubmission, DraftRequest } from "../electron/api";
+import type { Theme } from "../electron/theme";
 import { pendingAiSuggestions, submissionCount, updateSubmissionPhase } from "../electron/review-state";
 import type { SubmissionPhase } from "../electron/review-state";
 import { demoSession } from "./demo";
@@ -49,10 +49,6 @@ interface Draft extends Pick<DraftRequest, "items"> {
   rejections: RejectedSuggestionFeedback[];
 }
 
-function tint(color: string): CSSProperties {
-  return { "--reason-color": color } as CSSProperties;
-}
-
 function submissionStatus({ delivery }: DesktopSubmission, connected: boolean) {
   switch (delivery.status) {
     case "sent":
@@ -66,6 +62,7 @@ function submissionStatus({ delivery }: DesktopSubmission, connected: boolean) {
 }
 
 function App() {
+  const [theme, setTheme] = useState<Theme>(() => document.documentElement.dataset.theme === "light" ? "light" : "dark");
   const [session, setSession] = useState(initial);
   const [draft, setDraft] = useState(() => humanOnly(initial));
   const [versionId, setVersionId] = useState("");
@@ -131,6 +128,20 @@ function App() {
 
   function showError(error: unknown) {
     setFeedback(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /u, "") : String(error));
+  }
+
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    setTheme(next);
+    void api?.setTheme(next).catch(showError);
+    if (!query.has("themePreview")) {
+      try {
+        localStorage.setItem("aidoc.theme", next);
+      } catch (error) {
+        console.warn("无法写入浏览器主题偏好", error);
+      }
+    }
   }
 
   useEffect(() => {
@@ -379,6 +390,7 @@ function App() {
   const inboxConflicts = session?.inboxConflicts ?? 0;
   const inboxQueued = session?.inboxQueued ?? 0;
   const currentLabel = currentVersion?.label ?? "版本历史";
+  const themeAction = theme === "dark" ? "切换到亮色模式" : "切换到暗色模式";
 
   function rejectionForm(item: RevisionItem, siblings: RevisionItem[]) {
     if (rejecting?.itemId !== item.id) return null;
@@ -403,6 +415,7 @@ function App() {
   }
 
   const humanCard = (item: RevisionItem) => <section key={item.id} className={"reason-card human-card" + (active === item.id ? " focused" : "")}
+    data-reason-tone="human"
     data-target={item.id} onMouseEnter={() => setHovered(item.id)} onMouseLeave={() => setHovered(null)}>
     <div className="human-card-heading">
       <button className="locate-human" type="button" onClick={() => highlight(item.id, "panel")}>
@@ -423,6 +436,9 @@ function App() {
     <header className={"title-bar" + (query.get("platform") === "darwin" ? " mac" : "")}>
       <span className="app-symbol"><FileText size={15} strokeWidth={2} /></span>
       <span>AI协作文档</span>
+      <button className="theme-toggle" type="button" title={themeAction} aria-label={themeAction} onClick={toggleTheme}>
+        {theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
+      </button>
     </header>
     <div className="toolbar" aria-label="文档工具栏">
       <button type="button" className="control file-control" onClick={() => void openFile()} title={review?.documentPath}>
@@ -485,7 +501,7 @@ function App() {
             const multiple = siblings.length > 1;
             const emphasis = active === item.id ? " focused" : linked.has(item.id) ? " linked" : "";
             return <section key={item.id} data-target={item.id} data-group={group?.id}
-              className={"reason-card ai-card" + emphasis} style={tint(group ? GROUP_COLOR_PALETTE[group.color] : "#9AA0AC")}
+              className={"reason-card ai-card" + emphasis} data-reason-tone={group?.color ?? "human"}
               onMouseEnter={() => setHovered(item.id)} onMouseLeave={() => setHovered(null)}>
               <button type="button" className="reason-heading" onClick={() => highlight(item.id, "panel")}>
                 {group && <span className="reason-letter">{group.label}</span>}
@@ -514,6 +530,7 @@ function App() {
           })}
           {showHuman && <>
             {!historical && draft.rejections.map((rejection) => <article key={rejection.id} data-target={rejection.id}
+              data-reason-tone="rejection"
               className={"reason-card rejected-card" + (active === rejection.id ? " focused" : "")}
               onMouseEnter={() => setHovered(rejection.id)} onMouseLeave={() => setHovered(null)}>
                 <h3>{feedbackAnchors.some(({ id }) => id === rejection.id)
